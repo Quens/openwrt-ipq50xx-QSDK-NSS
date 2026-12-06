@@ -248,10 +248,10 @@ WAN on the internal GE PHY (not behind the switch) and LAN on an external switch
 | `h3c_magic-rc3000-v2` | RC3000 v2 | QCA8337, reset GPIO39 | `qca-ssdk` |
 | `h3c_magic-rc3000-v3` | RC3000 v3 | RTL8367S @0x1d | mainline DSA |
 
-**In the published images the RC3000 files are named after the hardware
-revision printed on the board, which is offset from the v-numbers here**: v2 is
-`HW-A`, v1 is `HW-B`, v3 is `HW-C` (e.g.
-`...-h3c_magic-rc3000-HW-A-squashfs-sysupgrade.bin`). The rename happens at
+**In the published images the RC3000 file names carry both the v-number and
+the hardware revision printed on the board**, which are offset: v2 is `HW-A`,
+v1 is `HW-B`, v3 is `HW-C` (e.g.
+`...-h3c_magic-rc3000v2-HW-A-squashfs-sysupgrade.bin`). The rename happens at
 build time; the profile and the sysupgrade metadata keep the v-number, so
 flashing is unaffected.
 

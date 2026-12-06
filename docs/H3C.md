@@ -19,16 +19,17 @@
 | 型号 | 运营商 | 硬件 | 本树设备名 | 发布文件里的名字 | DTB |
 |---|---|---|---|---|---|
 | H3C Magic NX30 | 零售 | MP02.1，QCA8337 | `h3c_magic-nx30` | — | `ipq5018-magic-nx30.dts` |
-| H3C Magic RC3000 | 电信 | v1（MP02.1，QCA8337） | `h3c_magic-rc3000-v1` | `HW-B` | `ipq5018-magic-rc3000-v1.dts` |
-| H3C Magic RC3000 | 电信 | v2（MP03.1，QCA8337） | `h3c_magic-rc3000-v2` | `HW-A` | `ipq5018-magic-rc3000-v2.dts` |
-| H3C Magic RC3000 | 电信 | v3（MP03.1，RTL8367S） | `h3c_magic-rc3000-v3` | `HW-C` | `ipq5018-magic-rc3000-v3.dts` |
+| H3C Magic RC3000 | 电信 | v1（MP02.1，QCA8337） | `h3c_magic-rc3000-v1` | `rc3000v1-HW-B` | `ipq5018-magic-rc3000-v1.dts` |
+| H3C Magic RC3000 | 电信 | v2（MP03.1，QCA8337） | `h3c_magic-rc3000-v2` | `rc3000v2-HW-A` | `ipq5018-magic-rc3000-v2.dts` |
+| H3C Magic RC3000 | 电信 | v3（MP03.1，RTL8367S） | `h3c_magic-rc3000-v3` | `rc3000v3-HW-C` | `ipq5018-magic-rc3000-v3.dts` |
 | RT3000 / RW3000 | 移动 / 联通 | 上述之一，按实际 revision 选 | 同上 | — | — |
 
-发布出来的 RC3000 固件按**板子丝印的硬件版本**命名，和本树的 v 号是错位的：
-**v2 是 HW-A，v1 是 HW-B，v3 是 HW-C**。构建时由 `build.yml` 的
+发布出来的 RC3000 固件**文件名同时带 v 号和板子丝印的硬件版本**，因为这两个号
+是错位的：**v2 是 HW-A，v1 是 HW-B，v3 是 HW-C**。构建时由 `build.yml` 的
 "Rename the H3C images to their hardware revision" 一步改名（`rc3000-v2` →
-`rc3000-HW-A`）。只改文件名，profile、DTS compatible 和 sysupgrade 元数据里的
-v 号不动，所以 `sysupgrade -n` 照旧校验通过。
+`rc3000v2-HW-A`），所以下载到的名字既能按 profile 号也能按丝印认。只改文件名，
+profile、DTS compatible 和 sysupgrade 元数据里的 v 号不动，所以 `sysupgrade -n`
+照旧校验通过。
 
 **四个 image 不能互换**，但原因和上一版写的不一样。QSDK 的硬件调查
 （`docs/H3C-IPQ50xx-Hardware-Research-v1.0.md`）把同一台"RT3000"拆成了三套

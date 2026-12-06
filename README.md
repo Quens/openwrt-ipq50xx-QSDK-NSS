@@ -201,9 +201,9 @@ bootloader 写的 UBI（`-74 EUCLEAN`）。8 是补丁作者在自己 V2 板子�
 | `h3c_magic-rc3000-v2` | RC3000 v2 | QCA8337，复位 GPIO39 | `qca-ssdk` |
 | `h3c_magic-rc3000-v3` | RC3000 v3 | RTL8367S @0x1d | mainline DSA |
 
-**发布固件里 RC3000 按板子丝印的硬件版本命名，和这里的 v 号错位**：v2 是
-`HW-A`，v1 是 `HW-B`，v3 是 `HW-C`（例如
-`...-h3c_magic-rc3000-HW-A-squashfs-sysupgrade.bin`）。构建时才改名，profile 与
+**发布固件里 RC3000 的文件名同时带 v 号和丝印上的硬件版本**（两个号是错位的：
+v2 是 `HW-A`，v1 是 `HW-B`，v3 是 `HW-C`），例如
+`...-h3c_magic-rc3000v2-HW-A-squashfs-sysupgrade.bin`。构建时才改名，profile 与
 sysupgrade 元数据仍是 v 号，刷机不受影响。
 
 **要先刷 [FlyFish-go 的 U-Boot](https://github.com/FlyFish-go/IPQ50XX-Uboot)**，
