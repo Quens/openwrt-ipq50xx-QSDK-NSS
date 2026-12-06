@@ -49,18 +49,41 @@ PBUF_EMPTY_POOL=4096
 
 nss_log() { logger -t nss-offload "[+$(cut -d. -f1 /proc/uptime)s] $@"; }
 
+# Anything that turns the offload off, or leaves the overlay read-only, is not
+# boot noise: tag it user.err so the LuCI log view marks it up instead of
+# blending it into the notice-level lines, and so a remote syslog keeps it at
+# a level worth alerting on.  The disarm used to go out as plain notice, which
+# is how an offload that switched itself off went unnoticed for several boots.
+# It does not make the line outlive the ring buffer, only findable in it.
+nss_log_err() { logger -t nss-offload -p user.err "[+$(cut -d. -f1 /proc/uptime)s] $@"; }
+
+# Whether this process changed anything on the overlay.  The flag writers set
+# it; nss_flush() does nothing without it.  Without this, stop() forced a
+# commit on every single boot cycle to persist a file that nss_confirm had
+# already removed 25 s after boot: an empty sync, a read-only remount, a
+# read-write remount, and a UBIFS journal write, to store nothing.
+nss_dirty=0
+
 nss_flush() {
 	# UBIFS rolls its journal back on nearly every unclean boot, so a bare
 	# sync does not keep a flag on disk - docs/RECOVERY.md records edits to
 	# /etc that vanished across reboots, including the WiFi handover's.  This
 	# flag's whole job is to survive a hang, which is exactly the unclean
 	# boot it would be lost in, so force the commit instead of trusting sync.
+	[ "$nss_dirty" = 1 ] || return 0
+	nss_dirty=0
+
 	sync
 	mount | grep ' /overlay ' | grep -q ubifs || return 0
-	mount -o remount,ro /overlay 2>/dev/null || return 0
-	mount -o remount,rw /overlay 2>/dev/null \
-		|| mount -o remount,rw /overlay 2>/dev/null \
-		|| nss_log "overlay is still read-only - reboot to recover"
+	mount -o remount,ro /overlay 2>/dev/null || {
+		nss_log "overlay will not remount read-only - the flag may not survive a hang"
+		return 0
+	}
+	if mount -o remount,rw /overlay 2>/dev/null ||
+	   { sleep 1; mount -o remount,rw /overlay 2>/dev/null; }; then
+		return 0
+	fi
+	nss_log_err "overlay is still read-only - rebooting is the only way back"
 }
 
 nss_core_answered() {
@@ -166,7 +189,7 @@ nss_confirm() {
 	  nss_core_answered || { ok=0; why="the NSS core never acknowledged the pbuf request"; }
 
 	  if [ "$ok" = 1 ]; then
-		rm -f "$FLAG"; nss_flush
+		rm -f "$FLAG"; nss_dirty=1; nss_flush
 		if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ]; then
 			nss_log "confirmed: NSS core up, eth0 up with carrier - offload kept"
 		else
@@ -179,17 +202,17 @@ nss_confirm() {
 
 boot() {
 	if [ -f "$DISABLED" ]; then
-		nss_log "disabled (/etc/nss-disabled); rm it and reboot to re-arm"
+		nss_log_err "disabled (/etc/nss-disabled); rm it and reboot to re-arm"
 		return 0
 	fi
 
 	if [ -f "$FLAG" ]; then
-		touch "$DISABLED"; rm -f "$FLAG"; nss_flush
-		nss_log "the previous boot loaded NSS and never confirmed it - disabling"
+		touch "$DISABLED"; rm -f "$FLAG"; nss_dirty=1; nss_flush
+		nss_log_err "the previous boot loaded NSS and never confirmed it - disabling"
 		return 0
 	fi
 
-	touch "$FLAG"; nss_flush
+	touch "$FLAG"; nss_dirty=1; nss_flush
 	nss_load && nss_confirm
 }
 
@@ -199,5 +222,12 @@ start() {
 }
 
 stop() {
-	rm -f "$FLAG"; nss_flush
+	# Only when there was a flag to remove.  nss_confirm normally took it out
+	# 25 s after boot, so this used to commit an empty overlay on every
+	# shutdown; nss_flush() refuses to run without nss_dirty now, but not
+	# touching the file at all is cheaper and clearer.
+	if [ -e "$FLAG" ]; then
+		rm -f "$FLAG"; nss_dirty=1
+	fi
+	nss_flush
 }
