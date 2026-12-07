@@ -10,6 +10,7 @@
 #                                                openwrt/0002-h3c-magic-nss.patch
 #                                                openwrt/0003-enable-zram.patch
 #                                                openwrt/0004-enable-tc-actions-*.patch
+#                                                openwrt/0005-broadcom-firmware-*.patch
 #   2. files OpenWrt does not have            -> openwrt/tree/, copied in place
 #   3. our own packages                       -> feed/, wired in as a feed
 #   4. patches to packages in other feeds     -> openwrt/feeds/, copied once the
@@ -48,7 +49,8 @@ fi
 # ---------------------------------------------------------------- 2. tracked edits
 say "Applying edits to upstream files"
 for p in 0001-cmcc-pz-l8-nss.patch 0002-h3c-magic-nss.patch 0003-enable-zram.patch \
-         0004-enable-tc-actions-for-nss-qdisc.patch; do
+         0004-enable-tc-actions-for-nss-qdisc.patch \
+         0005-broadcom-firmware-from-openwrt-mirror.patch; do
     PATCH="$HERE/openwrt/$p"
     [ -f "$PATCH" ] || continue
     if git -C "$OW" apply --reverse --check "$PATCH" 2>/dev/null; then
