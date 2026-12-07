@@ -397,30 +397,62 @@ jobs:
         # cannot be fetched is handed to `git clone` by its own Makefile recipe,
         # and a blocked port there waits forever.  #31's log ends where those
         # clones start (erofs-utils, gnulib over git://, make-ext4fs, ninja) and
-        # then prints nothing for 58 minutes until the job is cancelled.  A slow
-        # source server is the other way to stall: 5-10 KB/s never fails, it
-        # just never finishes (#34, #36), and nothing below the step ever runs.
+        # then prints nothing for 58 minutes until the job is cancelled.
+        #
+        # The cap is 10 min, not 25.  A healthy night needs 2.5 min (#30 got
+        # through in 153 s), and when the mirror collapses no amount of waiting
+        # helps: #38 measured sources.openwrt.org at 4 KB/s against 313 KB/s on
+        # sources.buildroot.net, sat out the full 25 min, and still entered the
+        # build with 22 targets missing.  Every tarball the build then wanted
+        # came back at the same 4 KB/s, which is how 73 min of compile became
+        # 191.  Waiting longer buys nothing -- the build refetches per package
+        # anyway -- so the ten minutes here are already a courtesy.
         #
         # tee, not a redirect: with the output going only to a file the step
         # shows nothing at all while it runs, which is indistinguishable from a
         # hang, and a cancelled run takes that file with it.  tee keeps the log
         # for the summary below and still streams the live tail to the UI.
         #
-        # Whatever is still missing afterwards is retried by the build itself,
-        # one package at a time, and fails with the package name attached.
+        # This step stays green when it comes up short: failing here would skip
+        # the build that has to try anyway.  The shortfall is written to the job
+        # summary instead, so a green check is read as "the step returned", not
+        # as "every tarball is in dl/".
         run: |
           cd openwrt
           mkdir -p dl
-          set -o pipefail
-          timeout -k 30 25m make download -j8 V=s 2>&1 | tee "$RUNNER_TEMP/download.log" || \
-            echo "::warning::make download did not finish (timed out at 25 min, or a package failed)"
+          before=$(ls dl | wc -l)
+          set +e
+          timeout -k 30 10m make download -j8 V=s 2>&1 | tee "$RUNNER_TEMP/download.log"
+          dl_rc=${PIPESTATUS[0]}
+          set -e
+          # 124 is the cap above; anything else is download.pl giving up
+          if [ "$dl_rc" -ne 0 ]; then
+            echo "::warning::make download exited $dl_rc (124 = the 10 min cap); the build refetches what is missing"
+          fi
           echo "--- failures ---"
           grep -iE 'download failed|^curl:|failed to connect|timed out|Error [0-9]' \
             "$RUNNER_TEMP/download.log" | sort | uniq -c | sort -rn | head -30 || true
           echo "--- last lines, i.e. what it was waiting on ---"
           tail -n 15 "$RUNNER_TEMP/download.log" || true
+          after=$(ls dl | wc -l)
+          failed=$(grep -c 'Download failed\.' "$RUNNER_TEMP/download.log" || true)
           echo "--- dl/ ---"
-          echo "  $(ls dl | wc -l) files, $(du -sh dl | cut -f1)"
+          echo "  $after files, $(du -sh dl | cut -f1)"
+          {
+            echo "### Source download"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| exit code | ${dl_rc} (124 = 10 min cap) |"
+            echo "| dl/ before | ${before} |"
+            echo "| dl/ after | ${after} |"
+            echo "| Download failed markers | ${failed:-0} |"
+            echo ""
+            echo "A non-zero exit is expected on a slow mirror: the build"
+            echo "refetches each missing tarball and fails with the package"
+            echo "name attached. This step being green does not mean the"
+            echo "sources are complete."
+          } >> "$GITHUB_STEP_SUMMARY"
           # a zero-length download is a silent poison pill later in the build
           find dl -size -1024c -type f -print -delete || true
 
