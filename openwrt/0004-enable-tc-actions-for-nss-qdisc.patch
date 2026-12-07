@@ -1,0 +1,29 @@
+Enable tc actions so qca-nss-qdisc can link
+
+qca-nss-qdisc.ko is the NSS backend SQM talks to, and /etc/init.d/nss-ecm
+insmods it unconditionally on every boot.  It calls tcf_block_get(),
+tcf_block_put() and tcf_classify(), which live in net/sched/cls_api.c but are
+only compiled when CONFIG_NET_CLS_ACT is set.  The generic 6.12 config sets
+CONFIG_NET_CLS=y and leaves ACT off, so without this the module either fails
+modpost with undefined tcf_* symbols or, once packaged, never loads, and the
+boot log keeps saying:
+
+  nss-ecm: [+28s] insmod qca-nss-qdisc failed (continuing)
+
+Verified against the kernel this tree ships: with NET_CLS_ACT=n /proc/kallsyms
+has tcf_destroy_chain (sch_api.c) but no tcf_block_get / tcf_block_put /
+tcf_classify at all.
+
+The added size is act_api.o plus whichever action modules a tc rule actually
+pulls in; nothing changes at runtime until someone attaches a qdisc.
+
+--- a/target/linux/qualcommax/ipq50xx/config-default
++++ b/target/linux/qualcommax/ipq50xx/config-default
+@@ -6,6 +6,7 @@
+ CONFIG_LEDS_PWM=y
+ CONFIG_MAXLINEAR_GPHY=y
+ CONFIG_MTD_SPI_NAND=y
++CONFIG_NET_CLS_ACT=y
+ CONFIG_NET_DEVLINK=y
+ CONFIG_NET_DSA=y
+ CONFIG_NET_DSA_QCA8K=y

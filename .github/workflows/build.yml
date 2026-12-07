@@ -238,6 +238,7 @@ jobs:
           missing=0
           for sym in \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
+            CONFIG_PACKAGE_kmod-qca-nss-drv-qdisc \
             CONFIG_PACKAGE_kmod-qca-nss-ecm \
             CONFIG_PACKAGE_kmod-qca-mcs \
             CONFIG_PACKAGE_kmod-qca-nss-dp \
@@ -255,6 +256,15 @@ jobs:
               echo "  MISS $sym"; missing=1
             fi
           done
+          # kmod-qca-nss-drv-qdisc is not decorative: /etc/init.d/nss-ecm
+          # insmods qca-nss-qdisc unconditionally and logs "insmod failed
+          # (continuing)" on every boot without it, and SQM has no NSS shaper
+          # to talk to.  It is gated on NSS_DRV_SHAPER_ENABLE and
+          # NSS_DRV_IGS_ENABLE, both of which the seeds set, so a defconfig
+          # that drops either silently drops the package too - hence the
+          # check.  The client is built with NSS_QDISC_PPE_ENABLE=n
+          # (feed/qca-nss-clients/Makefile), which is why it links on a part
+          # with no PPE and no bridge-mgr.
           # kmod-qca-ssdk is what drives the QCA8337 switch on the PZ-L8 and on
           # three of the four H3C boards, so a build without it is silently
           # LAN-less.  The DSA drivers are kernel symbols: they live in the
@@ -366,6 +376,28 @@ jobs:
           else
             echo "  System.map not found under ${kd:-<none>}, symbol counts skipped"
           fi
+          # qca-nss-qdisc.ko is what SQM talks to and what /etc/init.d/nss-ecm
+          # insmods on every boot.  Two independent things have to be true: the
+          # package must be selected (kmod-qca-nss-drv-qdisc, checked in .config
+          # earlier) and CONFIG_NET_CLS_ACT must be on (0004 patch), otherwise
+          # modpost reports undefined tcf_block_get/tcf_classify and the image
+          # ships without the module while every other check stays green.
+          f=$(find "$GITHUB_WORKSPACE/openwrt/build_dir" -maxdepth 12 -type f \
+                 -name qca-nss-qdisc.ko 2>/dev/null | head -1)
+          if [ -n "$f" ]; then
+            echo "  ok   qca-nss-qdisc.ko ($(stat -c %s "$f") bytes)"
+          else
+            echo "::error::qca-nss-qdisc.ko was never built - kmod-qca-nss-drv-qdisc did not make it into the config"
+            exit 1
+          fi
+          for s in tcf_block_get tcf_classify; do
+            if [ -n "$kd" ] && [ -f "$kd/System.map" ] && grep -q " $s\$" "$kd/System.map"; then
+              echo "  ok   $s built into the kernel"
+            else
+              echo "::error::$s absent - CONFIG_NET_CLS_ACT did not reach the kernel config, qca-nss-qdisc cannot link"
+              exit 1
+            fi
+          done
 
       # 400 patch demotes "netdev change notify with incorrect port %d" from
       # SSDK_ERROR to SSDK_DEBUG.  If it silently fails to apply, every lanX
