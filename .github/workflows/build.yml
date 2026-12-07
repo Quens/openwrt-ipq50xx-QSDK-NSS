@@ -334,10 +334,93 @@ jobs:
           done
           [ "$missing" = 0 ] || { echo "config seed did not survive defconfig"; exit 1; }
 
+      # musl lists a single URL and gets no mirror from projectsmirrors.json,
+      # which only rewrites URLs carrying an @PROJECT marker (busybox has one,
+      # musl does not).  download.pl does append the OpenWrt source server as a
+      # last resort for every file, so musl is not unreachable by construction -
+      # but on 2026-12-07 that host served 5-10 KB/s while sources.buildroot.net
+      # served the same file at 490 KB/s.  Across the whole dl/ set that is the
+      # difference between minutes and hours, and it fails without ever failing.
+      #
+      # So the two files that gate the toolchain are fetched from an independent
+      # host first.  curl is used rather than download.pl because --max-time is
+      # the only thing in this chain that actually gives up, and the result is
+      # verified against the PKG_HASH read from the tree - a wrong tarball is
+      # worse than no tarball, since it silently becomes a different libc.
+      #
+      # Every failure is a warning, not an error: the normal download path runs
+      # next and may still succeed.
+      - name: Pre-seed sources whose upstream is down
+        run: |
+          set -u
+          cd openwrt
+          mkdir -p dl
+          # Version, extension and hash come from the Makefile in the tree, not
+          # from this file: a dispatch against another ref then pre-seeds the
+          # file that ref wants, and the hash checked here is the one the build
+          # itself will check.
+          stage() {
+            local mk=$1 project=$2 ver hash ext file url
+            ver=$(sed -n 's/^PKG_VERSION:=//p' "$mk")
+            hash=$(sed -n 's/^PKG_HASH:=//p' "$mk")
+            ext=$(sed -n 's/^PKG_SOURCE:=//p' "$mk" |
+                  sed 's/^\$(PKG_NAME)-\$(PKG_VERSION)//')
+            if [ -z "$ver" ] || [ -z "$hash" ] || [ -z "$ext" ]; then
+              echo "::warning::cannot read version/hash/source from $mk"
+              return 1
+            fi
+            file="$project-$ver$ext"
+            url="https://sources.buildroot.net/$project/$file"
+            if [ -f "dl/$file" ]; then echo "  have $file"; return 0; fi
+            echo "  get  $file <- $url"
+            if ! curl -fsSL --connect-timeout 10 --max-time 180 --retry 1 \
+                   "$url" -o "dl/$file.part"; then
+              echo "::warning::$file could not be pre-seeded from $url"
+              rm -f "dl/$file.part"
+              return 1
+            fi
+            if [ "$(sha256sum "dl/$file.part" | cut -d' ' -f1)" != "$hash" ]; then
+              echo "::warning::$file from $url does not match $hash"
+              rm -f "dl/$file.part"
+              return 1
+            fi
+            mv "dl/$file.part" "dl/$file"
+          }
+          stage toolchain/musl/common.mk musl || true
+          stage package/utils/busybox/Makefile busybox || true
+          echo "  dl/: $(ls dl | wc -l) files, $(du -sh dl | cut -f1)"
+
       - name: Download sources
+        # Bounded on purpose.  download.pl gives curl a 5 s connect timeout and
+        # --retry 3, so an unreachable URL becomes four failures and moves on.
+        # What has no timeout at all is the fallback: a package whose tarball
+        # cannot be fetched is handed to `git clone` by its own Makefile recipe,
+        # and a blocked port there waits forever.  #31's log ends where those
+        # clones start (erofs-utils, gnulib over git://, make-ext4fs, ninja) and
+        # then prints nothing for 58 minutes until the job is cancelled.  A slow
+        # source server is the other way to stall: 5-10 KB/s never fails, it
+        # just never finishes (#34, #36), and nothing below the step ever runs.
+        #
+        # tee, not a redirect: with the output going only to a file the step
+        # shows nothing at all while it runs, which is indistinguishable from a
+        # hang, and a cancelled run takes that file with it.  tee keeps the log
+        # for the summary below and still streams the live tail to the UI.
+        #
+        # Whatever is still missing afterwards is retried by the build itself,
+        # one package at a time, and fails with the package name attached.
         run: |
           cd openwrt
-          make download -j8 V=s 2>&1 | grep -iE '^(Downloading|ERROR|.*failed)' || true
+          mkdir -p dl
+          set -o pipefail
+          timeout -k 30 25m make download -j8 V=s 2>&1 | tee "$RUNNER_TEMP/download.log" || \
+            echo "::warning::make download did not finish (timed out at 25 min, or a package failed)"
+          echo "--- failures ---"
+          grep -iE 'download failed|^curl:|failed to connect|timed out|Error [0-9]' \
+            "$RUNNER_TEMP/download.log" | sort | uniq -c | sort -rn | head -30 || true
+          echo "--- last lines, i.e. what it was waiting on ---"
+          tail -n 15 "$RUNNER_TEMP/download.log" || true
+          echo "--- dl/ ---"
+          echo "  $(ls dl | wc -l) files, $(du -sh dl | cut -f1)"
           # a zero-length download is a silent poison pill later in the build
           find dl -size -1024c -type f -print -delete || true
 
