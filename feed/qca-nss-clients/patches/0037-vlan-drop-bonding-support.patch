@@ -1,0 +1,38 @@
+vlan: drop the LAG/bonding path, this kernel has no bond_get_id
+
+This is the other half of what 0034 did for pppoe. vlan/Makefile defines
+BONDING_SUPPORT whenever CONFIG_BONDING is y or m, and nss_vlan_mgr.c then
+calls bond_get_id() - a helper that only exists in
+drivers/net/bonding/bonding.h together with the qca bonding patches, which
+the EDMA-rework kernel does not carry. The file includes <net/bonding.h>,
+not that one, so the call is an implicit declaration, and modules are built
+with -Werror=implicit-function-declaration:
+
+  vlan/nss_vlan_mgr.c:846:34: error: implicit declaration of function
+  'bond_get_id'; did you mean 'find_get_pid'?
+
+It stayed hidden for as long as nothing selected bonding: an undefined
+CONFIG_BONDING leaves the Makefile filter empty, so `#if defined
+(BONDING_SUPPORT)` around the call is false and the line is never compiled.
+Selecting kmod-bonding=m (83b9b1d) turned it on for the first time and
+qca-nss-clients stopped building.
+
+Drop the definition, exactly as 0034 does for pppoe. Both call sites
+(nss_vlan_mgr_create_instance and nss_vlan_mgr_add_bond_slave) declare
+`bondid = -1`, so without the macro they take the existing
+"Invalid LAG group id" early return instead of touching bond_get_id. That
+is the state every build before this one shipped, and plain VLANs are
+untouched. kmod-bonding itself stays available as =m for users; only the
+NSS vlan-mgr bond offload disappears, and it could never have linked on
+this kernel anyway.
+
+--- a/vlan/Makefile
++++ b/vlan/Makefile
+@@ -10,7 +10,3 @@
+ 
+ ccflags-y += -DNSS_VLAN_MGR_DEBUG_LEVEL=0
+ ccflags-y += -Wall -Werror
+-
+-ifneq (,$(filter $(CONFIG_BONDING),y m))
+-ccflags-y += -DBONDING_SUPPORT
+-endif
