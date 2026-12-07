@@ -292,6 +292,46 @@ jobs:
               echo "  MISS ipq-wifi-${dev} in ipq50xx.mk"; missing=1
             fi
           done
+          # kmods that are compiled but deliberately kept out of the image: the
+          # rootfs stays small, and the gh-pages repository serves them, so
+          # `apk add kmod-nft-tproxy` works after flashing.  These are checked with
+          # =m, not =y - defconfig keeps an explicit m, but drops a symbol whose
+          # dependencies it cannot satisfy without a word, and the only symptom
+          # would be a package missing from the published repository.
+          for sym in \
+            CONFIG_PACKAGE_kmod-bonding \
+            CONFIG_PACKAGE_kmod-fs-cifs \
+            CONFIG_PACKAGE_kmod-fs-exfat \
+            CONFIG_PACKAGE_kmod-fs-f2fs \
+            CONFIG_PACKAGE_kmod-fs-nfs \
+            CONFIG_PACKAGE_kmod-fs-ntfs3 \
+            CONFIG_PACKAGE_kmod-fs-vfat \
+            CONFIG_PACKAGE_kmod-gre \
+            CONFIG_PACKAGE_kmod-inet-diag \
+            CONFIG_PACKAGE_kmod-l2tp \
+            CONFIG_PACKAGE_kmod-netlink-diag \
+            CONFIG_PACKAGE_kmod-nf-conntrack-netlink \
+            CONFIG_PACKAGE_kmod-nft-queue \
+            CONFIG_PACKAGE_kmod-nft-socket \
+            CONFIG_PACKAGE_kmod-nft-tproxy \
+            CONFIG_PACKAGE_kmod-nls-cp437 \
+            CONFIG_PACKAGE_kmod-nls-iso8859-1 \
+            CONFIG_PACKAGE_kmod-nls-utf8 \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-qmi-wwan \
+            CONFIG_PACKAGE_kmod-usb-net-rndis \
+            CONFIG_PACKAGE_kmod-usb-serial-option \
+            CONFIG_PACKAGE_kmod-usb-storage \
+            CONFIG_PACKAGE_kmod-usb-storage-uas \
+            CONFIG_PACKAGE_kmod-vxlan
+          do
+            if grep -q "^${sym}=m$" .config; then
+              echo "  ok   $sym (=m)"
+            else
+              echo "  MISS $sym (=m)"; missing=1
+            fi
+          done
           [ "$missing" = 0 ] || { echo "config seed did not survive defconfig"; exit 1; }
 
       - name: Download sources
@@ -571,6 +611,19 @@ jobs:
           [ -f "$out/packages.adb" ] || { echo "::error::no package index in $out"; exit 1; }
           compgen -G "$out/kmod-qca-nss-drv-*.apk" >/dev/null \
             || { echo "::error::kmod-qca-nss-drv missing from the staged repository"; exit 1; }
+          # The =m kmods live in bin/targets/.../packages rather than
+          # bin/packages/<arch>/<feed> because they are target-specific, and
+          # this step copies that whole directory - but nothing has proven
+          # that layout yet on this tree, so sample one from each family.
+          # If any of these is absent the site serves an index that does not
+          # mention them, and `apk add` fails with "no such package" long
+          # after the build went green.
+          for p in kmod-nft-tproxy kmod-inet-diag kmod-gre kmod-fs-nfs kmod-bonding \
+                   kmod-usb-storage kmod-fs-vfat; do
+            compgen -G "$out/$p-*.apk" >/dev/null \
+              || { echo "::error::$p is not in the staged repository - the =m kmods are not reaching the site"; exit 1; }
+            echo "  ok   $p"
+          done
           echo "repository: $(find "$out" -maxdepth 1 -name '*.apk' | wc -l) packages, $(du -sh "$out" | cut -f1)"
 
       # The package directory existing proves nothing about the image: the file
