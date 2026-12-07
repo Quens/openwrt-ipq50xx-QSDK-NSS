@@ -557,6 +557,34 @@ build tree. The server merges **every** `.lmo` for the requested language in
 
 ---
 
+## Installing packages
+
+Besides the images, every build publishes **its own package repository** on
+[Pages](https://quens.github.io/openwrt-ipq50xx-QSDK-NSS/)
+(`build-<timestamp>/packages.adb`). The image lists it as its first source, so
+after `apk update` you can install what that build actually compiled:
+
+```sh
+apk update
+apk add kmod-fs-ext4        # for example; anything this build produced is there
+```
+
+The reason this exists: a kmod depends on `kernel=<version>~<vermagic>`, and the
+kmods in the official target feed were built against a different kernel, so they
+refuse to install. This tree patches its kernel and carries a hash in the
+vermagic. The image therefore lists only its own repository and the official
+user-space feeds (`base` / `luci` / `packages` / `routing` / `telephony` /
+`video`); the official target and kmods feeds are left out on purpose.
+
+- **`apk add` only, never `apk upgrade`**: the repository contains `kernel-*`,
+  and a full upgrade means replacing the kernel nobody tested.
+- One directory per build, and Pages keeps the newest four. An older image needs
+  a reflash before it can install anything.
+- The index itself is `build-<timestamp>/packages.adb`; the site's front page
+  lists the builds that are still kept.
+
+---
+
 ## Building
 
 ### GitHub Actions

@@ -465,6 +465,28 @@ po2lmo po/pzl8.zh-cn.po files/usr/lib/lua/luci/i18n/pzl8.zh-cn.lmo
 
 ---
 
+## 装软件包
+
+每次构建除了镜像，还在 [Pages](https://quens.github.io/openwrt-ipq50xx-QSDK-NSS/)
+上发布**这次构建自己的包仓库**（`build-<时间戳>/packages.adb`）。镜像里第一条软件源
+就指向它，所以 `apk update` 之后能直接装本构建编出来的包：
+
+```sh
+apk update
+apk add kmod-fs-ext4        # 举例，任何本构建编出来的包都在这个仓库里
+```
+
+为什么需要这一层：kmod 依赖 `kernel=<版本>~<vermagic>`，官方 target 源里的 kmod 是
+另一个内核编的，装上去只会报版本不符；而这棵树的内核打过补丁，vermagic 里带哈希。
+所以镜像只列自己的仓库和官方的用户态源（`base` / `luci` / `packages` / `routing` /
+`telephony` / `video`），官方 target 与 kmods 源被故意排除。
+
+- **只 `apk add`，不要 `apk upgrade`**：源里有 `kernel-*`，整体升级等于换内核。
+- 每个构建一个目录，Pages 只保留最近 4 个；用更早的镜像装包，需要重新刷机。
+- 索引本体是 `build-<时间戳>/packages.adb`，页面首页列出保留的构建和各自的索引。
+
+---
+
 ## 构建
 
 ### GitHub Actions

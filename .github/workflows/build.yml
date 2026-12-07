@@ -34,6 +34,16 @@ env:
   # Every device this workflow builds.  Adding one here is not enough: its
   # profile still has to exist in the image Makefile the patches install.
   DEVICES: cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3
+  # Every build publishes its own binary package repository on gh-pages, one
+  # directory per build.  A kmod depends on kernel=<version>~<vermagic> and
+  # installs nowhere but on an image from the same build, so a single rolling
+  # directory would hand old images packages built against a different kernel.
+  # These directories hold ~6 MB of .apk each, they are never reclaimed by git
+  # (the branch is rewritten as one orphan commit), and Pages caps a site at
+  # 1 GB - hence the hard prune.  Releases are not pruned, so an old image
+  # still downloads; it just cannot install packages any more.
+  KEEP_PAGES: "4"
+  PAGES_BASE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
 
 # One build per branch. A newer push cancels the older run rather than racing
 # it to the Releases page - both would publish with make_latest, and the loser
@@ -141,6 +151,32 @@ jobs:
             echo "::error::global ipq-wifi pick found - board data must come from DEVICE_PACKAGES only"
             exit 1
           fi
+
+      # The image has to name the directory its own packages will be published
+      # under, so the tag is decided before the build rather than in the
+      # metadata step after it.  files/ is copied over the tree at
+      # rootfs_prepare, which is later than package/install, so this file wins
+      # over the list the build generates from feeds.conf (that list points at
+      # the official target feed, whose kmods were built against a different
+      # kernel and install nowhere).
+      #
+      # The official target and kmods feeds are left out on purpose.  Only the
+      # user-space feeds stay, and they are listed by release rather than by
+      # snapshot so that base/luci keep matching the image's libraries.
+      - name: Point apk at this build's own package repository
+        run: |
+          set -eu
+          DATE=$(date '+%Y%m%d_%H%M%S')
+          echo "DATE=$DATE" >> "$GITHUB_ENV"
+          mkdir -p openwrt/files/etc/apk/repositories.d
+          {
+            # first, so a kmod resolves here before an official source claims it
+            echo "$PAGES_BASE/build-$DATE/packages.adb"
+            for f in base luci packages routing telephony video; do
+              echo "https://downloads.openwrt.org/releases/${OPENWRT_REF#v}/packages/aarch64_cortex-a53/$f/packages.adb"
+            done
+          } > openwrt/files/etc/apk/repositories.d/distfeeds.list
+          cat openwrt/files/etc/apk/repositories.d/distfeeds.list
 
       # SONiC fullcone NAT from openwrt-sonic-fullcone: its kernel, libnftnl,
       # nftables and fw4 patches and the LuCI options, put in place by that
@@ -274,11 +310,9 @@ jobs:
             echo "argon_commit=${ARGON_COMMIT:-none}"
             echo "fullcone_commit=${FULLCONE_COMMIT:-none}"
             echo "devices=$DEVICES"
+            echo "tag=build-${DATE:-unknown}"
             echo "date=$(date -u '+%Y-%m-%d %H:%M UTC')"
           } | tee "$GITHUB_WORKSPACE/build-info.txt"
-          # Seconds, because this is the tag: at minute resolution two runs
-          # finishing in the same minute ask GitHub for the same tag name.
-          echo "DATE=$(date '+%Y%m%d_%H%M%S')" >> "$GITHUB_ENV"
           echo "FIRMWARE=$GITHUB_WORKSPACE/openwrt/bin/targets/qualcommax/ipq50xx" >> "$GITHUB_ENV"
 
       - name: List what was produced
@@ -479,6 +513,123 @@ jobs:
           files+=( *.manifest )
           sha256sum -b "${files[@]}" > sha256sums
           cat sha256sums
+
+      # The image lists only its own repository and the official user-space
+      # feeds, so whatever it cannot get from those has to be published here:
+      # the target's own kmods (already in that directory) and the packages
+      # built from our local feed, which land in bin/packages/<arch>/pzl8 and
+      # are otherwise thrown away - nothing installs them at run time.
+      - name: Stage the package repository
+        if: success()
+        run: |
+          set -eu
+          cd openwrt
+          out="bin/targets/qualcommax/ipq50xx/packages"
+          [ -d "$out" ] || { echo "::error::no package directory at $out"; ls -l bin/targets/qualcommax/ipq50xx || true; exit 1; }
+          shopt -s nullglob
+          local_pkgs=( bin/packages/*/pzl8/*.apk )
+          echo "local feed: ${#local_pkgs[@]} packages"
+          if (( ${#local_pkgs[@]} == 0 )); then
+            echo "::warning::nothing under bin/packages/*/pzl8 - our own feed does not reach the repository"
+            ls bin/packages/*/ || true
+          else
+            cp -f "${local_pkgs[@]}" "$out/"
+          fi
+          make package/index
+          [ -f "$out/packages.adb" ] || { echo "::error::no package index in $out"; exit 1; }
+          compgen -G "$out/kmod-qca-nss-drv-*.apk" >/dev/null \
+            || { echo "::error::kmod-qca-nss-drv missing from the staged repository"; exit 1; }
+          echo "repository: $(find "$out" -maxdepth 1 -name '*.apk' | wc -l) packages, $(du -sh "$out" | cut -f1)"
+
+      # The package directory existing proves nothing about the image: the file
+      # has to survive into the staged root.  package/install writes the list
+      # from feeds.conf and rootfs_prepare copies files/ over the tree
+      # afterwards, and this is the only place that order is checked.
+      - name: Check the image lists this build's repository
+        if: success()
+        run: |
+          set -eu
+          f=$(find openwrt/build_dir -path '*root-*/etc/apk/repositories.d/distfeeds.list' -print -quit)
+          [ -n "$f" ] || { echo "::error::no distfeeds.list in the staged root"; exit 1; }
+          echo "--- $f"
+          cat "$f"
+          grep -q "/build-$DATE/packages.adb" "$f" \
+            || { echo "::error::the staged root does not list this build's repository"; exit 1; }
+
+      # Contents of the branch: one directory per build with that build's .apk
+      # and its index, plus README and docs so the Pages site keeps the
+      # documentation it had while main was the source.  Rewritten as a single
+      # orphan commit every time: the branch holds binaries, its history is of
+      # no use, and a fresh commit keeps the repository from growing by ~6 MB
+      # per build forever.
+      #
+      # Runs before the release on purpose.  An image whose repository is a
+      # 404 is worse than no release, because apk update then fails on every
+      # boot of that image.
+      - name: Publish the package repository and the site
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          site="$RUNNER_TEMP/gh-pages"
+          rm -rf "$site"
+          mkdir -p "$site"
+          git init -q "$site"
+          cd "$site"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git fetch -q --depth=1 origin gh-pages 2>/dev/null; then
+            git checkout -q -b gh-pages FETCH_HEAD
+          else
+            echo "no gh-pages branch yet, starting one"
+            git checkout -q --orphan gh-pages
+          fi
+
+          tag="build-$DATE"
+          mkdir -p "$tag"
+          cp -a "$FIRMWARE/packages/." "$tag/"
+          [ -f "$tag/packages.adb" ] || { echo "::error::$tag has no package index"; exit 1; }
+
+          # README.md would be turned into index.html by jekyll-readme-index and
+          # collide with the page generated from index.md, so it travels under a
+          # name that rule does not touch.
+          cp -f "$GITHUB_WORKSPACE/pzl8-nss/README.md" manual.md
+          cp -f "$GITHUB_WORKSPACE/pzl8-nss/README.en.md" .
+          rm -rf docs
+          cp -r "$GITHUB_WORKSPACE/pzl8-nss/docs" docs
+
+          # No mapfile and no find -printf: this block is also run locally
+          # against a throwaway bare repository, where both differ.
+          builds=$(for d in build-*/; do [ -d "$d" ] && printf '%s\n' "${d%/}"; done \
+            | grep -E '^build-[0-9]{8}_[0-9]{6}$' | sort -r || true)
+          echo "builds on the branch: $(echo $builds)"
+          n=$(printf '%s\n' "$builds" | grep -c . || true)
+          if [ "$n" -gt "$KEEP_PAGES" ]; then
+            printf '%s\n' "$builds" | tail -n +$((KEEP_PAGES + 1)) | while read -r old; do
+              echo "prune $old"
+              rm -rf "./$old"
+            done
+          fi
+
+          python3 "$GITHUB_WORKSPACE/pzl8-nss/scripts/gh-pages.py" \
+            --tag "build-$DATE" \
+            --firmware "$FIRMWARE" \
+            --site . \
+            --out index.md \
+            --pages-base "$PAGES_BASE" \
+            --repo-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --openwrt-ref "$OPENWRT_REF" \
+            --openwrt-commit "$(sed -n 's/^openwrt_commit=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
+            --project-commit "$(sed -n 's/^project_commit=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
+            --built-at "$(sed -n 's/^date=//p' "$GITHUB_WORKSPACE/build-info.txt")" \
+            --keep "$KEEP_PAGES"
+
+          git checkout -q --orphan gh-pages-new
+          git add -A
+          git -c user.name=github-actions -c user.email=github-actions@github.com \
+            commit -qm "packages and images, newest $tag ($(du -sh "$tag" | cut -f1))"
+          git push -q --force origin gh-pages-new:gh-pages
+          echo "published: $PAGES_BASE/build-$DATE/packages.adb"
 
       - name: Write the release notes
         if: success()
