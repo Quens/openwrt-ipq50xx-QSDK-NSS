@@ -427,10 +427,30 @@ jobs:
       - name: Build
         run: |
           cd openwrt
-          make -j$(nproc) || {
-            echo "::warning::parallel build failed, retrying single-threaded for a readable log"
-            make -j1 V=s
-          }
+          # The parallel pass is what fails first, and it is silent: without V=s
+          # it only prints the " make[3] -C ... compile" dispatch list, so the
+          # compiler error never reaches the log. The old fallback was
+          # `make -j1 V=s`, which re-walked the whole tree serially (30 min+)
+          # before reaching the failing package -- and cancelling the run in
+          # the meantime threw the only useful output away.
+          # Keep the full output in build.log (uploaded as an artifact) and
+          # reopen just the package the log names, with V=s.
+          set +e
+          make -j$(nproc) 2>&1 | tee build.log \
+            | grep -E --line-buffered 'ERROR: package|error: |^ make\[3\] -C .* compile$'
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            pkg=$(sed -n 's#.*ERROR: package/\([^ ]*\) failed to build.*#\1#p' build.log | tail -1)
+            echo "::warning::parallel build failed (rc=$rc), failing package: ${pkg:-not named in the log}"
+            if [ -n "$pkg" ]; then
+              echo "::group::rebuilding package/$pkg with V=s"
+              make V=s "package/$pkg/compile" 2>&1 | tail -150 || true
+              echo "::endgroup::"
+            fi
+            echo "::error::build failed; the compiler error is above, full log in build.log"
+            exit 1
+          fi
 
       - name: Collect build metadata
         if: success()
@@ -894,5 +914,6 @@ jobs:
           name: build-logs
           path: |
             openwrt/logs/**
+            openwrt/build.log
             openwrt/.config
           if-no-files-found: ignore
