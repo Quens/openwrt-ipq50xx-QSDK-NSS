@@ -306,9 +306,10 @@ jobs:
           # vfat, ntfs3, f2fs) and the two legacy code pages only vfat uses.
           # vxlan, gre and bonding are data-centre or LAG features with nothing
           # to do on a home router.  What is left is what such a box actually
-          # runs: remote mounts (cifs, nfs), transparent proxying (tproxy,
-          # which is why nls-utf8 stays - cifs wants it for iocharset), L2TP,
-          # and the diagnostic pair behind ss/netstat plus conntrack.
+          # runs: remote mounts (cifs, nfs), transparent proxying (tproxy, and
+          # nft-queue for the NFQUEUE userspace that does the same job by hand),
+          # L2TP, and the diagnostic pair behind ss/netstat plus conntrack.
+          # nls-utf8 stays because cifs wants it for iocharset=utf8.
           for sym in \
             CONFIG_PACKAGE_kmod-fs-cifs \
             CONFIG_PACKAGE_kmod-fs-nfs \
@@ -316,6 +317,7 @@ jobs:
             CONFIG_PACKAGE_kmod-l2tp \
             CONFIG_PACKAGE_kmod-netlink-diag \
             CONFIG_PACKAGE_kmod-nf-conntrack-netlink \
+            CONFIG_PACKAGE_kmod-nft-queue \
             CONFIG_PACKAGE_kmod-nft-tproxy \
             CONFIG_PACKAGE_kmod-nls-utf8
           do
