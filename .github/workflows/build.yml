@@ -466,7 +466,10 @@ jobs:
           # before reaching the failing package -- and cancelling the run in
           # the meantime threw the only useful output away.
           # Keep the full output in build.log (uploaded as an artifact) and
-          # reopen just the package the log names, with V=s.
+          # reopen just the package the log names, with V=s.  The rebuild is
+          # appended to build.log too: without that, the artifact is 10 KB of
+          # " make[3] -C ... compile" lines and the only real error lives in
+          # the job console, which is exactly what #38 shipped.
           set +e
           make -j$(nproc) 2>&1 | tee build.log \
             | grep -E --line-buffered 'ERROR: package|error: |^ make\[3\] -C .* compile$'
@@ -477,7 +480,7 @@ jobs:
             echo "::warning::parallel build failed (rc=$rc), failing package: ${pkg:-not named in the log}"
             if [ -n "$pkg" ]; then
               echo "::group::rebuilding package/$pkg with V=s"
-              make V=s "package/$pkg/compile" 2>&1 | tail -150 || true
+              make V=s "package/$pkg/compile" 2>&1 | tee -a build.log | tail -150 || true
               echo "::endgroup::"
             fi
             echo "::error::build failed; the compiler error is above, full log in build.log"
