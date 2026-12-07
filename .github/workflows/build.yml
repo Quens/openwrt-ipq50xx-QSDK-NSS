@@ -298,33 +298,26 @@ jobs:
           # =m, not =y - defconfig keeps an explicit m, but drops a symbol whose
           # dependencies it cannot satisfy without a word, and the only symptom
           # would be a package missing from the published repository.
+          #
+          # The list is short on purpose.  No board in this tree enables a USB
+          # controller (there is no `usb@` node in any of the six DTS files), so
+          # the whole storage / usb-net / usb-serial stack is gone, and with it
+          # the filesystems that need a local block device behind them (exfat,
+          # vfat, ntfs3, f2fs) and the two legacy code pages only vfat uses.
+          # vxlan, gre and bonding are data-centre or LAG features with nothing
+          # to do on a home router.  What is left is what such a box actually
+          # runs: remote mounts (cifs, nfs), transparent proxying (tproxy,
+          # which is why nls-utf8 stays - cifs wants it for iocharset), L2TP,
+          # and the diagnostic pair behind ss/netstat plus conntrack.
           for sym in \
-            CONFIG_PACKAGE_kmod-bonding \
             CONFIG_PACKAGE_kmod-fs-cifs \
-            CONFIG_PACKAGE_kmod-fs-exfat \
-            CONFIG_PACKAGE_kmod-fs-f2fs \
             CONFIG_PACKAGE_kmod-fs-nfs \
-            CONFIG_PACKAGE_kmod-fs-ntfs3 \
-            CONFIG_PACKAGE_kmod-fs-vfat \
-            CONFIG_PACKAGE_kmod-gre \
             CONFIG_PACKAGE_kmod-inet-diag \
             CONFIG_PACKAGE_kmod-l2tp \
             CONFIG_PACKAGE_kmod-netlink-diag \
             CONFIG_PACKAGE_kmod-nf-conntrack-netlink \
-            CONFIG_PACKAGE_kmod-nft-queue \
-            CONFIG_PACKAGE_kmod-nft-socket \
             CONFIG_PACKAGE_kmod-nft-tproxy \
-            CONFIG_PACKAGE_kmod-nls-cp437 \
-            CONFIG_PACKAGE_kmod-nls-iso8859-1 \
-            CONFIG_PACKAGE_kmod-nls-utf8 \
-            CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
-            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
-            CONFIG_PACKAGE_kmod-usb-net-qmi-wwan \
-            CONFIG_PACKAGE_kmod-usb-net-rndis \
-            CONFIG_PACKAGE_kmod-usb-serial-option \
-            CONFIG_PACKAGE_kmod-usb-storage \
-            CONFIG_PACKAGE_kmod-usb-storage-uas \
-            CONFIG_PACKAGE_kmod-vxlan
+            CONFIG_PACKAGE_kmod-nls-utf8
           do
             if grep -q "^${sym}=m$" .config; then
               echo "  ok   $sym (=m)"
@@ -756,8 +749,8 @@ jobs:
           # If any of these is absent the site serves an index that does not
           # mention them, and `apk add` fails with "no such package" long
           # after the build went green.
-          for p in kmod-nft-tproxy kmod-inet-diag kmod-gre kmod-fs-nfs kmod-bonding \
-                   kmod-usb-storage kmod-fs-vfat; do
+          for p in kmod-nft-tproxy kmod-inet-diag kmod-fs-nfs kmod-fs-cifs \
+                   kmod-l2tp kmod-nls-utf8; do
             compgen -G "$out/$p-*.apk" >/dev/null \
               || { echo "::error::$p is not in the staged repository - the =m kmods are not reaching the site"; exit 1; }
             echo "  ok   $p"
