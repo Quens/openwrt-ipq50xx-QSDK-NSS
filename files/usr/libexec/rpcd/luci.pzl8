@@ -56,10 +56,37 @@ wifi_temps() {
 	done
 }
 
-# "Min\tAvg\tMax" then a row of percentages, one block per NSS core.
+# cpu_load_ubi prints one block per NSS core: a "Min Avg Max" header and then
+# a row of three percentages. Which of the two layouts a build uses (header
+# and row on separate lines, or all six tokens on one) is not worth betting
+# on, so take every percentage in the file and read them three at a time. That
+# also removes the dependence on the header sitting directly above the row.
+#
+# The previous version read the first triple and exited, which reported core0
+# as if it were the whole NSS. On a single-core part that is the same answer,
+# on anything else it silently hides a busy core.
+#
+# Aggregation, since the caller shows one pair of numbers:
+#   min = the lowest of the per-core minima
+#   avg = the mean of the per-core averages (round to nearest)
+#   max = the highest of the per-core peaks
+# core count is returned with it so a caller can say "N cores" if it wants.
 nss_load() {
 	[ -r "$nss_stats" ] || return 1
-	awk '/Min/ { getline; gsub(/%/, ""); print $1 " " $2 " " $3; exit }' "$nss_stats"
+	awk '
+		{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+%$/) v[n++] = $i + 0 }
+		END {
+			if (n < 3) exit 1
+			c = int(n / 3)
+			mn = 100; av = 0; mx = 0
+			for (k = 0; k < c; k++) {
+				if (v[k * 3]     < mn) mn = v[k * 3]
+				if (v[k * 3 + 2] > mx) mx = v[k * 3 + 2]
+				av += v[k * 3 + 1]
+			}
+			printf "%d %d %d %d\n", mn, int(av / c + 0.5), mx, c
+		}
+	' "$nss_stats"
 }
 
 # Byte counters come from the netdev, which nss-dp fills from the NSS's own
@@ -146,7 +173,8 @@ emit_status() {
 	nss=$(nss_load)
 	if [ -n "$nss" ]; then
 		set -- $nss
-		printf ',"nss":{"min":%s,"avg":%s,"max":%s}' "${1:-0}" "${2:-0}" "${3:-0}"
+		printf ',"nss":{"min":%s,"avg":%s,"max":%s,"cores":%s}' \
+			"${1:-0}" "${2:-0}" "${3:-0}" "${4:-1}"
 	fi
 
 	ecm=$(read1 /sys/kernel/debug/ecm/ecm_db/connection_count)
