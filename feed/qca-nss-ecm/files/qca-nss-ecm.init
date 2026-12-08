@@ -26,13 +26,25 @@
 USE_PROCD=1
 
 sysctl_update() {
-  local name value file
+  local name value file current
 
   name=${1//\//\\/}
   value=${2//\//\\/}
   file=${3:-/etc/sysctl.d/qca-nss-ecm.conf}
 
   if [ -r "/proc/sys/${name//./\/}" ]; then
+    # Idempotent on purpose. start_service() clears all three bridge sysctls
+    # and stop_service() clears them again, so one reload used to rewrite this
+    # file nine times for values that were already in place. sed -i always
+    # replaces the file, i.e. always costs a UBIFS commit, even when the new
+    # content is byte-identical. Both the live value and the persisted line
+    # have to agree before this is a no-op, so a stale file still gets fixed.
+    current=$(cat "/proc/sys/${name//./\/}" 2>/dev/null)
+    if [ "$current" = "$2" ] &&
+       grep -qE "^[[:space:]]*${name}[[:space:]]*=[[:space:]]*${value}[[:space:]]*$" \
+         "$file" 2>/dev/null; then
+      return
+    fi
     sed -i -e '/^#\?\(\s*'"${name}"'\s*=\s*\).*/{s//\1'"${value}"'/;:a;n;ba;q}' \
       -e '$a'"${name}"'='"${value}" "${file}"
     sysctl -w ${name}=${value}
@@ -72,8 +84,26 @@ get_front_end_mode() {
 }
 
 disable_packet_steering() {
-  uci -q set network.globals.packet_steering=0 && uci commit network.globals.packet_steering
-  uci -q del network.globals.steering_flows    && uci commit network.globals.steering_flows
+  local ps sf changed=
+
+  # netifd's build-time packet steering is what ECM wants off, and it stays
+  # off, so the steady state is "already right". Checking first turns the
+  # twice-per-start uci commit into a one-off: the old code committed
+  # /etc/config/network two separate times on every start, stop and reload,
+  # each commit a full rewrite on UBIFS. Both options are now written and
+  # committed together, so the worst case is one commit instead of two.
+  ps=$(uci -q get network.globals.packet_steering)
+  sf=$(uci -q get network.globals.steering_flows)
+
+  if [ "$ps" != "0" ]; then
+    uci -q set network.globals.packet_steering=0 && changed=1
+  fi
+  if [ -n "$sf" ]; then
+    uci -q del network.globals.steering_flows && changed=1
+  fi
+  if [ -n "$changed" ]; then
+    uci -q commit network
+  fi
 
   if [ -e "/usr/libexec/platform/packet-steering.sh" ]; then
     /usr/libexec/platform/packet-steering.sh 0
@@ -108,6 +138,16 @@ set_front_end() {
   local get_front_end_mode=${1:-0}
   local module_conf=/etc/modules.conf
   [ ! -r "$module_conf" ] && touch "$module_conf"
+
+  # load_ecm() calls this on every start, and the mode is a constant derived
+  # from /etc/config/ecm, so after the first boot the line already says what
+  # is about to be written. Skip the sed then: it rewrites the whole file and
+  # costs a UBIFS commit for a byte-identical result.
+  if grep -qE "^options ecm.*front_end_selection=$get_front_end_mode([[:space:]]|$)" \
+       "$module_conf" 2>/dev/null; then
+    return
+  fi
+
   # If "options ecm" exists, modify or append front_end_selection
   if grep -q "^options ecm" "$module_conf"; then
     if grep -q "front_end_selection=" "$module_conf"; then
