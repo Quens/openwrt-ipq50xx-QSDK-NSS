@@ -159,3 +159,23 @@ bash -e /tmp/assert_local.sh    # 期望 "  ok   the mesh port follows vendor 00
 `NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC` 和 `nss_wifi_vdev.h` 里那组
 `NSS_WIFI_VDEV_MESH_EXT_DATA_PKT_TYPE_*` 都可达；`wdev_to_ieee80211_vif`、
 `ath11k_vif_to_arvif`、`ath11k_nss_ab_of_netdev` 在此前成功编译过的树里已用过。
+
+## 编译前逐项复核（等待 `48926850305` 期间）
+
+| vendor 0002 | 我们的树 | 结论 |
+| --- | --- | --- |
+| `nss_register_wifi_vdev_if(..., link_vdev_data_receive, link_vdev_special_data_receive, ..., (struct net_device *)netdev->ieee80211_ptr, 0)` | 999Q 的 `ath11k_nss_mesh_link_vdev_data_cb/_ext_cb` + `ieee80211_ptr` | 一致 |
+| `vdev_cfg->vap_ext_mode = WIFI_VDEV_EXT_MODE_MESH_LINK`，`mesh_mode_en` 保持 0 | 991 基座 `vdev_configure()` 同样只设 `vap_ext_mode` | 一致 |
+| `ath11k_nss_vdev_set_cmd(..., MCBC_EXC_TO_HOST, 1)` 在 `assoc_link_vap` 之后 | 991 在 `vdev_create()` 对所有 vdev 设 1 | 值一致，时序略早，可接受 |
+| `mesh_up`: `if_create_sync` → `assoc_link_vap` → `if_up` → MCBC_EXC | 998 `mesh_up()` 同序，末尾 `ieee80211_mesh_path_offld_resync()` 等价 999-992 | 一致 |
+| config msg: ttl 32 / refresh 1000 ms / `MPP_LEARNING_MODE_INDEPENDENT_NSS` / `block_mesh_forwarding=0` / 五个 config_flags | 998 逐字段相同 | 一致 |
+| 生产 TX `nss_wifi_vdev_tx_buf()`，`meshmgr_tx_buf` 只在 `debug_mode` | 999Q 删除 manager 分支 | 一致 |
+| `nss_wifi_meshmgr_if_create_sync(netdev, cfg, data_cb, ext_data_cb, event_cb)` | 998 传的就是 999Q 改的 `ath11k_nss_mesh_ext_data_cb`；clients 把回调注册在 `WIFI_MESH_INNER`/`OUTER` | `MPATH_NOT_FOUND_EXC` 落点正确 |
+
+**一处文档性瑕疵（不影响功能，故不再触发新构建）**：999Q 的 TX hunk 上方残留一段来自
+`999-ath11k-nss-mesh-wire-up.patch` 的旧注释，还在论证"unicast 应走 manager"。代码与
+vendor 0002 一致；**以代码和本节表格为准，不要读那段旧注释**。
+
+刷机前置条件已确认：两台 `/etc/modules.d/34-ath11k-nss` 已恢复 `nss_offload_mask=3
+nss_refill_hold=3 frame_mode=2`，当前运行时仍是 `mask=2`（保证刷机前可通信），
+`sysupgrade` 保留配置重启后自然进入 offload 状态。
