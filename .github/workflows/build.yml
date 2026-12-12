@@ -249,7 +249,8 @@ jobs:
             test -f "$SP/$f" || { echo "::error::mac80211 hook $f is missing"; exit 1; }
           done
           for f in 998-*.patch 999-ath11k-nss-mesh-wire-up.patch \
-                   9991-*.patch 999P-*.patch 999Q-*.patch 999R-*.patch 999S-*.patch; do
+                   9991-*.patch 999P-*.patch 999Q-*.patch 999R-*.patch 999S-*.patch \
+                   999T-*.patch; do
             ls $AP/$f >/dev/null 2>&1 || { echo "::error::mesh patch $f is missing"; exit 1; }
           done
 
@@ -309,6 +310,24 @@ jobs:
             { echo "::error::999S never calls the native-wifi transform"; exit 1; }
           grep -qF 'IEEE80211_QOS_CTL_LEN' $AP/999S-*.patch ||
             { echo "::error::999S does not strip the QoS control field"; exit 1; }
+
+          # 999T is observation only.  It splits the mesh TX path into
+          # unicast/multicast and records vdev acceptance, and dumps the
+          # config at both places that build a mesh config message.  Without
+          # these, "ARP never resolves but a pinned unicast ping works"
+          # cannot tell a host-side loss from a firmware mesh-layer drop.
+          for n in uc mc uc_fail mc_fail; do
+            grep -qF "ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_$n);" $AP/999T-*.patch ||
+              { echo "::error::999T is missing the nss_mesh_tx_$n counter"; exit 1; }
+          done
+          grep -qF 'is_multicast_ether_addr(ieee80211_get_DA(hdr))' $AP/999T-*.patch ||
+            { echo "::error::999T never identifies the multicast mesh frames"; exit 1; }
+          grep -qE '^\+[[:space:]]*ret = ath11k_nss_tx\(arvif, skb\);' $AP/999T-*.patch ||
+            { echo "::error::999T never records the vdev's TX result"; exit 1; }
+          grep -qE '^\+[[:space:]]*atomic_inc\(&ath11k_nss_mesh_tx_mc_fail\);' $AP/999T-*.patch ||
+            { echo "::error::999T never counts a rejected multicast frame"; exit 1; }
+          test "$(grep -c 'nss: mesh cfg forward=' $AP/999T-*.patch)" -eq 2 ||
+            { echo "::error::999T does not dump both mesh config paths"; exit 1; }
 
           # 998 includes <nss_wifi_meshmgr.h>, a qca-nss-clients header, from
           # ath11k/nss.c.  The vendor-port branch was cut from the clean

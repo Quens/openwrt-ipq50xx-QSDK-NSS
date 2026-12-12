@@ -1,0 +1,125 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: count the mesh TX split and dump the mesh config
+
+The vendor-port build sends unicast and multicast mesh frames down the same
+native-wifi link vdev.  Host-side counters only prove that a frame reached
+ath11k_nss_dp_tx(); they cannot say whether it was a multicast frame (ARP,
+DHCP, PREQ), whether the vdev accepted it, or what the manager was told about
+mesh forwarding.  That is why the current symptom - unicast works after ARP
+is pinned, broadcast/ARP never resolves - is still ambiguous.
+
+Add four read-only sysfs counters to nss_export.c: unicast and multicast
+frames handed to ath11k_nss_tx(), and the failures from each.  The counters
+are atomic and named after the kernel module parameter, so a ping window can
+be read from /sys/module/ath11k/parameters/ without stopping traffic:
+
+  nss_mesh_tx_uc, nss_mesh_tx_mc
+  nss_mesh_tx_uc_fail, nss_mesh_tx_mc_fail
+
+Also dump the three config fields and config_flags in both places that build
+a nss_wifi_mesh_config_msg: ath11k_nss_mesh_up() and
+ath11k_nss_mesh_config_update().  The latter is called on every
+BSS_CHANGED_BEACON and unconditionally overwrites mesh_forward, so a single
+notification carrying forward=0 would turn block_mesh_forwarding on forever;
+the dump makes that visible instead of inferred.
+
+This patch only observes.  It does not change the forwarding policy or the
+TX path.
+
+Verified: applies to the 991/996/997/999/999R/999S nss_export.c and to the
+998/999/9991/999P/999Q nss.c, and the result matches the hand-edited replay.
+
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -2714,6 +2714,11 @@
+ 			    NSS_WIFI_MESH_CONFIG_FLAG_MPATH_REFRESH_VALID |
+ 			    NSS_WIFI_MESH_CONFIG_FLAG_BLOCK_MESH_FWD_VALID;
+ 
++	ath11k_warn(ab,
++		    "nss: mesh cfg forward=%u block_fwd=%u ttl=%u refresh_ms=%u flags=0x%x\n",
++		    forward, cfg->block_mesh_forwarding, cfg->ttl,
++		    cfg->mesh_path_refresh_time, cfg->config_flags);
++
+ 	status = nss_wifi_meshmgr_mesh_config_update_sync(arvif->nss.mesh_handle,
+ 							  cfg);
+ 	kfree(cfg);
+@@ -2812,6 +2817,12 @@
+ 				    NSS_WIFI_MESH_CONFIG_FLAG_BLOCK_MESH_FWD_VALID |
+ 				    NSS_WIFI_MESH_CONFIG_FLAG_LOCAL_MAC_VALID;
+ 
++		ath11k_warn(ab,
++			    "nss: mesh cfg forward=%u block_fwd=%u ttl=%u refresh_ms=%u flags=0x%x\n",
++			    arvif->nss.mesh_forward,
++			    cfg->block_mesh_forwarding, cfg->ttl,
++			    cfg->mesh_path_refresh_time, cfg->config_flags);
++
+ 		handle = nss_wifi_meshmgr_if_create_sync(arvif->nss.ndev, cfg,
+ 							     ath11k_nss_mesh_data_cb,
+ 							     ath11k_nss_mesh_ext_data_cb,
+--- a/drivers/net/wireless/ath/ath11k/nss_export.c
++++ b/drivers/net/wireless/ath/ath11k/nss_export.c
+@@ -17,6 +17,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/module.h>
++#include <linux/etherdevice.h>
+ #include <linux/unaligned.h>
+ #include <linux/platform_device.h>
+ 
+@@ -136,6 +137,29 @@
+ 		 " never fill, by the same slot numbering");
+ 
+ /*
++ * Debug-only mesh TX split.  The host side has already counted a frame as
++ * handed to ath11k_nss_dp_tx() by the time it reaches here; what it cannot
++ * tell yet is whether the frame was unicast or multicast, and whether the
++ * vdev accepted it.  Keep the four counters atomic so a ping window can be
++ * read from sysfs without stopping traffic.
++ */
++#define ATH11K_NSS_MESH_TX_COUNTER(name)				       \
++static atomic_t ath11k_##name = ATOMIC_INIT(0);				       \
++static int ath11k_##name##_show(char *buf, const struct kernel_param *kp)       \
++{									       \
++	return scnprintf(buf, PAGE_SIZE, "%u\n", atomic_read(&ath11k_##name));    \
++}									       \
++static const struct kernel_param_ops ath11k_##name##_ops = {		       \
++	.get = ath11k_##name##_show,					       \
++};									       \
++module_param_cb(name, &ath11k_##name##_ops, NULL, 0444)
++
++ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_uc);
++ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_mc);
++ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_uc_fail);
++ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_mc_fail);
++
++/*
+  * ath11k_nss_soc_slot()
+  *	The stable index for a SoC, by what it is rather than when it probed.
+  *
+@@ -1259,8 +1283,25 @@
+ 	 * vdevs never reach this: they got the 802.3 conversion above (or an
+ 	 * encap-offload frame that was already 802.3).
+ 	 */
+-	if (mesh)
++	if (mesh) {
++		struct ieee80211_hdr *hdr = (void *)skb->data;
++		bool mc = is_multicast_ether_addr(ieee80211_get_DA(hdr));
++
++		if (mc)
++			atomic_inc(&ath11k_nss_mesh_tx_mc);
++		else
++			atomic_inc(&ath11k_nss_mesh_tx_uc);
++
+ 		ath11k_nss_tx_encap_nwifi(skb);
++		ret = ath11k_nss_tx(arvif, skb);
++		if (ret) {
++			if (mc)
++				atomic_inc(&ath11k_nss_mesh_tx_mc_fail);
++			else
++				atomic_inc(&ath11k_nss_mesh_tx_uc_fail);
++		}
++		return ret;
++	}
+ 
+ 	return ath11k_nss_tx(arvif, skb);
+ }
