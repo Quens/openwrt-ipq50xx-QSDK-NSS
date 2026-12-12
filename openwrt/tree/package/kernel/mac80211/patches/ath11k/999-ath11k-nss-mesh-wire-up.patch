@@ -1,0 +1,372 @@
+From: mesh offload bring-up <nss@local>
+Subject: [PATCH] ath11k: make the 802.11s vdev an offloadable one
+
+998 registers a mesh vif with the NSS mesh manager and programs its path
+table, and every step of that reports success: the handle is created, the
+link vdev is associated with it, the peer is in NSS's address table.  On air
+it forwards nothing.  Measured on two boards with the wire between them down:
+
+  phy0-mesh0 tx_packets climbs once per frame handed to the bridge,
+  rx_packets stays at 0, the far end's nss_rxstats does not move at all,
+  the peer link is ESTAB at -17 dBm and HWMP frames cross fine,
+  ping loses every packet, encryption=none changes nothing.
+
+The vdev told NSS it was an AP, and that is the problem rather than a bug in
+it: ath11k has no mesh vdev type.  ath11k_mac_op_add_interface() maps
+NL80211_IFTYPE_MESH_POINT onto WMI_VDEV_TYPE_AP plus
+WMI_VDEV_SUBTYPE_MESH_11S, so ath11k_nss_opmode() returns AP for a mesh vdev
+and is right to - a link vdev does beacon, and the stations it has plinks
+with do become its peers.  What was never said is that it is the mesh link,
+and where its frames have to go:
+
+  - vap_ext_mode was left at 0 in the vdev configuration message, so the VAP
+    was an AP and nothing more: the manager knew the link by interface
+    number, the firmware did not know it by role.  The vendor driver sets
+    vap_ext_mode and nothing else on a mesh point, and this matches it -
+    mesh_mode_en stays 0 for the same reason, rather than because it was
+    forgotten.
+
+  - ath11k_nss_tx() handed every frame to the link vdev.  The only thing that
+    knows where a unicast mesh frame goes is the manager's path table, so
+    unicast now goes to its encapsulation interface,
+    nss_wifi_meshmgr_tx_buf(), which writes the mesh header and hands the
+    result to the link.  Broadcast and multicast have no path to look up and
+    go to the link vdev, which floods them to the peers it has: that is the
+    split the vendor driver makes, and without it ARP has nowhere to go and
+    a working mesh still looks dead.
+
+    The manager's statuses are their own enum, not the vdev transmit one, so
+    that call does not share its variable: -Werror=enum-conversion is the
+    build saying so.  The vendor casts; a second variable says the same
+    thing without pretending the two types are one.
+
+And with that the frame needs converting properly.  A mesh frame from
+mac80211 has already had its path resolved, so addr1..4 are hop addresses:
+the MSDU's own destination and source are addr3/addr4, or the address
+extension when the mesh header carries one.  ath11k_nss_80211_to_8023() took
+ieee80211_get_DA/SA(), which for a four-address frame return the next hop and
+the value FromDS says is the source - for mesh that is this node's own mesh
+address.  The Mesh Control header also stayed in, which puts the flags, TTL,
+sequence number and extension in the middle of the Ethernet frame.
+
+One change here is not about forwarding.  Taking the mesh vdev down left the
+manager's handle - and the netdev references it takes at creation - alive,
+so mac80211 could never unregister that netdev again:
+
+  unregister_netdevice: waiting for phy0-mesh0 to become free. Usage count = 2
+
+and the radio never came back.  The handle now goes down with the interface.
+
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+index cf3e70f..ccd8d10 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -2592,6 +2592,23 @@ static void ath11k_nss_mesh_up(struct ath11k_vif *arvif)
+ 		    arvif->nss.if_num);
+ }
+ 
++/*
++ * Taking the mesh interface down takes the whole handle with it, and that is
++ * not tidiness.
++ *
++ * nss_wifi_meshmgr_if_create_sync() dev_hold()s the netdev and registers two
++ * NSS interfaces against it, and all three references are only released when
++ * the manager's context is destroyed.  Down-but-not-destroyed therefore leaves
++ * the netdev alive with a usage count, and the next time mac80211 unregisters
++ * it - which is what a radio restart does - it waits forever:
++ *
++ *   unregister_netdevice: waiting for phy0-mesh0 to become free. Usage count = 2
++ *
++ * and the radio never comes back.  Measured, at mask 3, on the first bounce.
++ * So the handle goes at the same time as the interface: the peer link it was
++ * forwarding for is going away too, and HWMP re-resolves the paths when it
++ * comes back.
++ */
+ static void ath11k_nss_mesh_down(struct ath11k_vif *arvif)
+ {
+ 	struct ath11k_base *ab = arvif->ar->ab;
+@@ -2606,6 +2623,8 @@ static void ath11k_nss_mesh_down(struct ath11k_vif *arvif)
+ 			    arvif->nss.mesh_handle, status);
+ 
+ 	arvif->nss.mesh_up = false;
++
++	ath11k_nss_mesh_destroy(arvif);
+ }
+ 
+ /*
+@@ -2616,6 +2635,7 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+ {
+ 	struct ath11k_nss_soc *nss = &arvif->ar->ab->nss;
+ 	nss_tx_status_t status;
++	nss_wifi_meshmgr_status_t mesh_status;
+ 
+ 	if (!arvif->nss.created || !nss->ctx)
+ 		return -ENODEV;
+@@ -2641,7 +2661,63 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+ 		return -ENOMEM;
+ 
+ 	skb->next = NULL;
++
++	/*
++	 * A mesh frame does not go to its link vdev unless it has to.  That
++	 * vdev is one NSS forwards to the stations it has peers for, and a
++	 * unicast mesh frame's destination is by definition not one of them:
++	 * it is somewhere along a path HWMP resolved, and the only thing that
++	 * knows the path is the mesh manager.  So unicast goes to the
++	 * manager's encapsulation interface, which looks the destination up
++	 * in the table it keeps, writes the mesh header and hands the result
++	 * to the link.
++	 *
++	 * Broadcast and multicast have no path to look up - they are for every
++	 * node at once - and the link vdev is what floods: its peers are the
++	 * plinks, so it delivers to all of them.  That is also what the vendor
++	 * driver does, and it is the difference between a mesh whose ARP
++	 * works and one that looks dead.
++	 *
++	 * Unicast to the link vdev instead is what this did before, and what
++	 * it does is nothing at all: measured with two boards, tx_packets
++	 * climbed one per frame handed over, rx stayed at zero on both ends,
++	 * and the peer's NSS receive counters did not move.
++	 */
++	if (ath11k_nss_is_mesh(arvif)) {
++		if (!arvif->nss.mesh_up) {
++			if (net_ratelimit())
++				ath11k_warn(arvif->ar->ab,
++					    "nss: mesh vdev %u is not up yet, dropping a frame\n",
++					    arvif->vdev_id);
++			/*
++			 * Frames already gone are reported as sent, the way
++			 * the length check above does: the caller frees what
++			 * comes back with an error, and this one has.
++			 */
++			dev_kfree_skb_any(skb);
++			return 0;
++		}
++
++		if (!is_multicast_ether_addr(skb->data)) {
++			/*
++			 * A separate status type, not the vdev one: the
++			 * manager's statuses are its own enum, and
++			 * -Werror=enum-conversion says so at build time.  The
++			 * vendor casts instead, which says the same thing less
++			 * clearly.  Either way the caller only asks whether NSS
++			 * took the frame.
++			 */
++			mesh_status = nss_wifi_meshmgr_tx_buf(arvif->nss.mesh_handle,
++							      skb);
++			if (mesh_status != NSS_WIFI_MESHMGR_SUCCESS)
++				return -EIO;
++
++			return 0;
++		}
++	}
++
+ 	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
++
+ 	if (status != NSS_TX_SUCCESS)
+ 		return -EIO;
+ 
+@@ -2713,6 +2789,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+ 	cfg->vdev_id	 = vif->vdev_id;
+ 	cfg->opmode	 = vif->nss_opmode;
+ 
++	/*
++	 * The one field that says what this vdev is: vap_ext_mode names it
++	 * the mesh link - the VAP that carries the frames and reports the
++	 * ones the path table could not place.  Without it the vdev is an AP
++	 * with stations it has no peers for.
++	 *
++	 * mesh_mode_en stays 0.  That is not an omission: the vendor driver's
++	 * mesh offload configures a mesh point with vap_ext_mode alone, and
++	 * this follows it rather than guessing that a second, similarly named
++	 * field has to agree.
++	 */
++	if (ath11k_nss_is_mesh(arvif))
++		cfg->vap_ext_mode = WIFI_VDEV_EXT_MODE_MESH_LINK;
++
+ 	nss_wifi_vdev_msg_init(msg, ifnum,
+ 			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
+ 			       sizeof(*cfg), NULL, NULL);
+diff --git a/drivers/net/wireless/ath/ath11k/nss_export.c b/drivers/net/wireless/ath/ath11k/nss_export.c
+index a4605b4..132531d 100644
+--- a/drivers/net/wireless/ath/ath11k/nss_export.c
++++ b/drivers/net/wireless/ath/ath11k/nss_export.c
+@@ -829,6 +829,17 @@ static u32 ath11k_nss_opmode(u32 vdev_type)
+ 		return ATH11K_NSS_OPMODE_IBSS;
+ 	case WMI_VDEV_TYPE_MONITOR:
+ 		return ATH11K_NSS_OPMODE_MONITOR;
++	/*
++	 * There is no mesh case here on purpose.  ath11k has no mesh vdev
++	 * type: ath11k_mac_op_add_interface() gives a mesh point
++	 * WMI_VDEV_TYPE_AP and WMI_VDEV_SUBTYPE_MESH_11S, so it arrives
++	 * here as an AP and is configured as one, which is right - a link
++	 * vdev does beacon, and its plink peers do become stations.
++	 *
++	 * What the vdev is not told here is that it is a mesh link.  That is
++	 * vap_ext_mode, set in the configuration message; see
++	 * ath11k_nss_vdev_create().
++	 */
+ 	default:
+ 		return ATH11K_NSS_OPMODE_UNKNOWN;
+ 	}
+@@ -936,6 +947,18 @@ EXPORT_SYMBOL(ath11k_nss_get_peers);
+  * hence the rate-limited warning rather than a counter nobody reads.
+  */
+ 
++/*
++ * The Mesh Control header's Address Extension values.  include/linux/ieee80211.h
++ * has them next to struct ieee80211s_hdr, which is what tells mac80211 where
++ * the MSDU's own addresses are; they are restated here only so that a kernel
++ * that moved them does not turn into a build error in this file.
++ */
++#ifndef MESH_FLAGS_AE
++#define MESH_FLAGS_AE		0x3
++#define MESH_FLAGS_AE_A4	0x1
++#define MESH_FLAGS_AE_A5_A6	0x2
++#endif
++
+ /*
+  * ath11k_nss_80211_to_8023()
+  *	Rewrite an 802.11 data frame as 802.3, in place.
+@@ -945,17 +968,27 @@ EXPORT_SYMBOL(ath11k_nss_get_peers);
+  * outright.  Doing it directly also makes the address mapping explicit -
+  * ieee80211_get_DA/SA already know which of addr1..3 to use in each direction.
+  *
+- * The trick with the ethertype: after pulling the 802.11 header and the first
+- * six bytes of the RFC 1042 header, skb->data sits on the two ethertype bytes,
+- * so pushing twelve bytes of addresses in front of them completes an Ethernet
++ * A mesh frame is not just an address mapping.  Between the 802.11 header and
++ * the LLC sits the Mesh Control header: flags, TTL and sequence number, and -
++ * when the flags' Address Extension says so - one or two more addresses.  What
++ * mac80211 has resolved by the time the frame gets here is a path, so addr1..4
++ * are hop addresses; the MSDU's own destination and source are addr3/addr4 or
++ * in the extension, never addr1/addr2.  The mesh manager builds the 802.11
++ * header back from its own path table, so all it wants from here is the MSDU's
++ * two addresses and its payload: ether_addr_copy(da, ieee80211_get_DA(hdr))
++ * would hand it this node's next hop as the destination.
++ *
++ * The trick with the ethertype: after pulling the headers and the first six
++ * bytes of the RFC 1042 header, skb->data sits on the two ethertype bytes, so
++ * pushing twelve bytes of addresses in front of them completes an Ethernet
+  * header with no copying of the payload.
+  */
+-static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
++static int ath11k_nss_80211_to_8023(struct sk_buff *skb, bool mesh)
+ {
+ 	static const u8 rfc1042[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
+ 	u8 da[ETH_ALEN], sa[ETH_ALEN];
+-	unsigned int hdrlen, payload;
++	unsigned int hdrlen, meshlen, payload;
+ 	bool snap;
+ 	u8 *eth;
+ 
+@@ -963,19 +996,82 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
+ 	if (skb->len < hdrlen)
+ 		return -EINVAL;
+ 
+-	payload = skb->len - hdrlen;
+-	snap = payload >= 8 &&
+-	       !memcmp(skb->data + hdrlen, rfc1042, sizeof(rfc1042));
++	meshlen = 0;
++
++	if (mesh) {
++		struct ieee80211s_hdr *mhdr = (void *)(skb->data + hdrlen);
++		u8 ae;
+ 
+-	ether_addr_copy(da, ieee80211_get_DA(hdr));
+-	ether_addr_copy(sa, ieee80211_get_SA(hdr));
++		/*
++		 * flags, ttl and seqnum at least.  What has to come off in
++		 * front of the LLC is 6, 12 or 18 bytes depending on the
++		 * Address Extension; see IEEE 802.11-2020 9.3.2.8.
++		 */
++		if (skb->len < hdrlen + 6)
++			return -EINVAL;
++
++		ae = mhdr->flags & MESH_FLAGS_AE;
++
++		if (ae == MESH_FLAGS_AE_A5_A6) {
++			/* the MSDU's own addresses, for proxied traffic */
++			if (skb->len < hdrlen + 18)
++				return -EINVAL;
++			ether_addr_copy(da, mhdr->eaddr1);
++			ether_addr_copy(sa, mhdr->eaddr2);
++			meshlen = 18;
++		} else if (ae == MESH_FLAGS_AE_A4) {
++			if (skb->len < hdrlen + 12)
++				return -EINVAL;
++			ether_addr_copy(da, hdr->addr3);
++			ether_addr_copy(sa, mhdr->eaddr1);
++			meshlen = 12;
++		} else if (ieee80211_has_tods(hdr->frame_control) &&
++			   ieee80211_has_fromds(hdr->frame_control)) {
++			/*
++			 * Unicast, no extension: RA TA DA SA.  mac80211 puts
++			 * the source in addr4 as well and leaves addr1 zero
++			 * for the path lookup that happens after this, so the
++			 * MSDU's own addresses are addr3 and addr4.
++			 */
++			ether_addr_copy(da, hdr->addr3);
++			ether_addr_copy(sa, hdr->addr4);
++			meshlen = 6;
++		} else {
++			/*
++			 * Group addressed, no extension: DA TA SA.
++			 * ieee80211_fill_mesh_addresses() sets FromDS alone
++			 * here, copies the source into addr2 and addr3 and
++			 * writes no addr4 at all - so requiring both DS bits,
++			 * as this did, rejected every multicast frame with
++			 * -EINVAL before it reached the mesh manager, and the
++			 * interface sent nothing at all.  Measured: five
++			 * rejected frames in two seconds at every mesh up,
++			 * fc=0x4288, len=136, no traffic on either side.
++			 *
++			 * The destination is addr1.  addr3 holds this node's
++			 * own address, so treating it as the destination
++			 * would hand the mesh manager a group that is our own
++			 * source.
++			 */
++			ether_addr_copy(da, hdr->addr1);
++			ether_addr_copy(sa, hdr->addr2);
++			meshlen = 6;
++		}
++	} else {
++		ether_addr_copy(da, ieee80211_get_DA(hdr));
++		ether_addr_copy(sa, ieee80211_get_SA(hdr));
++	}
++
++	payload = skb->len - hdrlen - meshlen;
++	snap = payload >= 8 &&
++	       !memcmp(skb->data + hdrlen + meshlen, rfc1042, sizeof(rfc1042));
+ 
+ 	if (snap) {
+ 		/*
+ 		 * RFC1042: drop the SNAP header and let the two ethertype
+ 		 * bytes that follow it become the ethernet type field.
+ 		 */
+-		skb_pull(skb, hdrlen + sizeof(rfc1042));
++		skb_pull(skb, hdrlen + meshlen + sizeof(rfc1042));
+ 	} else {
+ 		/*
+ 		 * A plain 802.2 frame, which is what mac80211's
+@@ -992,7 +1065,7 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
+ 		if (payload > ETH_DATA_LEN)
+ 			return -EINVAL;
+ 
+-		skb_pull(skb, hdrlen);
++		skb_pull(skb, hdrlen + meshlen);
+ 	}
+ 
+ 	if (skb_headroom(skb) < 2 * ETH_ALEN + (snap ? 0 : 2))
+@@ -1055,7 +1128,9 @@ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+ 			return 0;
+ 		}
+ 
+-		ret = ath11k_nss_80211_to_8023(skb);
++		ret = ath11k_nss_80211_to_8023(skb,
++					       arvif->vif->type ==
++					       NL80211_IFTYPE_MESH_POINT);
+ 		if (ret) {
+ 			/*
+ 			 * Log this loudly, not at debug level.  Every firmware

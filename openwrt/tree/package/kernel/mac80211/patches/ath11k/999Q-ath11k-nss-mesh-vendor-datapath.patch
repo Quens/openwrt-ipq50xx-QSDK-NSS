@@ -1,0 +1,358 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: align the mesh data path with vendor 0002
+
+This is the single patch that puts the vendor's mesh arrangement in place on
+top of the 998/999/9991 skeleton, instead of adding another diagnostic knob
+over a path that was built differently.  Reference: kuncy7/openwrt-nss-edma,
+c3po-tag-8021q, package/kernel/mac80211/patches/nss/mesh/0002.
+
+Vendor 0002's own subject says what matters: "Tx/Rx data path on mesh link
+vap uses native wifi format" and "Mesh obj vap handles packets in ether
+format. No Tx on Mesh obj vap is expected".  Four callbacks, two metadata
+formats, one production transmit path:
+
+  mesh obj data      -> deliver_rx() to the bridge (already 998)
+  mesh obj extended  -> nss_wifi_mesh_encap_ext_pkt_metadata;
+                        MPATH_NOT_FOUND_EXC is sent back out the mesh netdev
+                        with eth_type_trans()+dev_queue_xmit(), which is what
+                        makes mesh_nexthop_resolve() emit a PREQ and finally
+                        feeds the firmware's empty path table
+  mesh link data     -> not expected, dropped
+  mesh link special  -> dma_unmap_single() the per-packet metadata before
+                        reading pkt_type (the vendor's own follow-up fix:
+                        nss-drv unmaps only the payload, so without it the
+                        type comes from stale cache lines), then MCBC_RX and
+                        RX_MCAST_EXC go to ath11k_dp_rx_from_nss()
+
+On the transmit side the production path is nss_wifi_vdev_tx_buf() for every
+frame, as in vendor 0002; nss_wifi_meshmgr_tx_buf() there is gated behind
+debug_mode.  The mesh link is told native wifi (encap/decap 1) and registered
+with the vif's wireless_dev and its own callbacks, exactly as
+ath11k_nss_mesh_vdev_register() does.
+
+Two further bits of vendor 0002: dump replies are data messages, so neither
+callback checks response (measured 5, not ACK), and num_entries is bounded by
+cm->len before the entry array is walked, as dump_entries_valid() does.
+
+Measured on the two boards before this port, with the mesh offload built the
+old way: firmware path table 0 entries, a unicast frame that leaves the
+sender and never reaches the peer, and a frame with the sender's own address
+looped back through its decap to the bridge.  Those are the three things this
+arrangement is meant to answer in one build rather than over another round of
+patches.
+
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -133,6 +133,16 @@
+ #define ATH11K_NSS_DECAP_TYPE		2
+ 
+ /*
++ * Vendor 0002: "Tx/Rx data path on mesh link vap uses native wifi format".
++ * A mesh point is the one vdev whose 802.11 header mac80211 still builds;
++ * told Ethernet (2) the firmware reads the destination at offset 12 of that
++ * header, which is LLC/SNAP, and the path table fills with 08:00:45:xx:xx:xx
++ * and 08:06:00:01:08:00 instead of addresses.
++ */
++#define ATH11K_NSS_MESH_ENCAP_TYPE	1
++#define ATH11K_NSS_MESH_DECAP_TYPE	1
++
++/*
+  * NSS_WIFILI_PEER_UPDATE_AUTH_FLAG.  The header in this qca-nss-drv numbers it
+  * 43; the firmware answers only to 44, and the vendor binary sends 44.
+  */
+@@ -177,17 +187,24 @@
+ static atomic_t ath11k_nss_rx_extdrop = ATOMIC_INIT(0);
+ 
+ 
++static atomic_t ath11k_nss_rx_meshext = ATOMIC_INIT(0);
++static atomic_t ath11k_nss_rx_meshup = ATOMIC_INIT(0);
++static atomic_t ath11k_nss_rx_meshlost = ATOMIC_INIT(0);
++
+ static int ath11k_nss_rxstats_get(char *buf, const struct kernel_param *kp)
+ {
+ 	return scnprintf(buf, PAGE_SIZE,
+-			 "data=%d ext=%d noab=%d short=%d eapol=%d up=%d extdrop=%d\n",
++			 "data=%d ext=%d noab=%d short=%d eapol=%d up=%d extdrop=%d meshext=%d meshup=%d meshlost=%d\n",
+ 			 atomic_read(&ath11k_nss_rx_data),
+ 			 atomic_read(&ath11k_nss_rx_ext),
+ 			 atomic_read(&ath11k_nss_rx_noab),
+ 			 atomic_read(&ath11k_nss_rx_short),
+ 			 atomic_read(&ath11k_nss_rx_eapol),
+ 			 atomic_read(&ath11k_nss_rx_up),
+-			 atomic_read(&ath11k_nss_rx_extdrop));
++			 atomic_read(&ath11k_nss_rx_extdrop),
++			 atomic_read(&ath11k_nss_rx_meshext),
++			 atomic_read(&ath11k_nss_rx_meshup),
++			 atomic_read(&ath11k_nss_rx_meshlost));
+ }
+ 
+ 
+@@ -1968,8 +1985,14 @@
+ 	struct nss_wifi_mesh_path_dump_entry *entry;
+ 	u32 i, entries;
+ 
+-	/* num_entries is the firmware's; do not walk past the message. */
++	/* Vendor 0002's dump_entries_valid(): cm->len excludes the common
++	 * header, so the entry array must fit in what is left after the dump
++	 * header.  The firmware owns num_entries.
++	 */
+ 	entries = dump->num_entries;
++	if (mmsg->cm.len < sizeof(*dump) ||
++	    entries > (mmsg->cm.len - sizeof(*dump)) / sizeof(*entry))
++		entries = 0;
+ 	if (entries > 64)
+ 		entries = 64;
+ 
+@@ -1997,8 +2020,7 @@
+ 	 * with.  It has to be handled before the rejection check below, which
+ 	 * would otherwise report it as a rejected message.
+ 	 */
+-	if (msg->type == NSS_WIFI_MESH_MSG_PATH_TABLE_DUMP &&
+-	    msg->response == NSS_CMN_RESPONSE_ACK) {
++	if (msg->type == NSS_WIFI_MESH_MSG_PATH_TABLE_DUMP) {
+ 		ath11k_nss_mesh_path_table_print(ab,
+ 						 (struct nss_wifi_mesh_msg *)msg);
+ 		return;
+@@ -2033,12 +2055,134 @@
+ 	ath11k_nss_rx_deliver(ab, dev, skb);
+ }
+ 
++/*
++ * Vendor 0002, ath11k_nss_mesh_obj_ext_data_callback().  This is the half
++ * that closes the loop when the firmware's path table is empty: every frame
++ * here carries an nss_wifi_mesh_encap_ext_pkt_metadata in the headroom, and
++ * MPATH_NOT_FOUND_EXC is a unicast frame the firmware had no next hop for.
++ *
++ * The vendor sends that frame back out the mesh netdev with eth_type_trans()
++ * and dev_queue_xmit().  That is a round trip through mac80211, and it is the
++ * only thing that makes mesh_nexthop_resolve() emit a PREQ: once the path is
++ * resolved, 401's config_mesh_offload_path op issues the ADD and the firmware
++ * gets the entry it was missing.  Delivering it to the bridge instead floods
++ * it to the AP ports, nothing ever asks mac80211 for a path, and the table
++ * stays empty - the measured failure of every earlier port attempt.
++ */
+ static void ath11k_nss_mesh_ext_data_cb(struct net_device *dev,
+ 					struct sk_buff *skb,
+ 					struct napi_struct *napi)
+ {
+-	/* Same split as the vdev callback: not all of these are frames. */
+-	ath11k_nss_mesh_data_cb(dev, skb, napi);
++	struct nss_wifi_mesh_encap_ext_pkt_metadata *md;
++	struct ath11k_base *ab = ath11k_nss_ab_of_netdev(dev);
++	int metadata_len;
++
++	if (!ab) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	metadata_len = NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE + sizeof(*md);
++	if (skb_headroom(skb) < metadata_len) {
++		if (net_ratelimit())
++			ath11k_warn(ab, "nss: mesh obj ext has invalid headroom %d\n",
++				    skb_headroom(skb));
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	md = (struct nss_wifi_mesh_encap_ext_pkt_metadata *)
++		(skb->head + NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE);
++
++	switch (md->pkt_type) {
++	case NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC:
++		skb->dev = dev;
++		skb->protocol = eth_type_trans(skb, dev);
++		skb_reset_network_header(skb);
++		dev_queue_xmit(skb);
++		break;
++	default:
++		if (net_ratelimit())
++			ath11k_warn(ab, "nss: mesh obj ext pkt_type %u dropped\n",
++				    md->pkt_type);
++		dev_kfree_skb_any(skb);
++		break;
++	}
++}
++
++/*
++ * Vendor 0002, ath11k_nss_mesh_link_vdev_data_receive() and
++ * ..._special_data_receive().  The mesh link is registered with its own
++ * callbacks and with the vif's wireless_dev, not the netdev, because a frame
++ * that goes back to mac80211 has to be attributed to a vif.
++ *
++ * The ordinary data callback is not expected to see a frame at all: mesh
++ * traffic is handled by the two mesh-object nodes.  The special callback is
++ * where group-addressed exceptions land, and the per-packet metadata has to
++ * be dma_unmap_single()'d before it is read - nss-drv unmaps only the
++ * payload, so without this pkt_type comes from stale cache lines.  Vendor
++ * 0002's follow-up fix says exactly that, and its absence explains an
++ * exception path that reports the wrong type and drops every frame.
++ */
++static void ath11k_nss_mesh_link_vdev_data_cb(struct net_device *dev,
++					   struct sk_buff *skb,
++					   struct napi_struct *napi)
++{
++	atomic_inc(&ath11k_nss_rx_meshlost);
++	dev_kfree_skb_any(skb);
++}
++
++static void ath11k_nss_mesh_link_vdev_ext_cb(struct net_device *dev,
++					  struct sk_buff *skb,
++					  struct napi_struct *napi)
++{
++	struct wireless_dev *wdev = (struct wireless_dev *)dev;
++	struct ieee80211_vif *vif = wdev_to_ieee80211_vif(wdev);
++	struct ath11k_vif *arvif = vif ? ath11k_vif_to_arvif(vif) : NULL;
++	struct nss_wifi_vdev_per_packet_metadata *md;
++	struct ath11k_skb_rxcb *rxcb;
++	struct ath11k_base *ab;
++	int metadata_len;
++
++	atomic_inc(&ath11k_nss_rx_meshext);
++	if (!arvif) {
++		dev_kfree_skb_any(skb);
++		return;
++	}
++	ab = arvif->ar->ab;
++
++	metadata_len = NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET + sizeof(*md);
++	if (skb_headroom(skb) < metadata_len) {
++		if (net_ratelimit())
++			ath11k_warn(ab, "nss: mesh link ext has invalid headroom %d\n",
++				    skb_headroom(skb));
++		dev_kfree_skb_any(skb);
++		return;
++	}
++
++	dma_unmap_single(ab->dev, virt_to_phys(skb->head), metadata_len,
++			 DMA_FROM_DEVICE);
++
++	md = (struct nss_wifi_vdev_per_packet_metadata *)
++		(skb->head + NSS_WIFI_VDEV_PER_PACKET_METADATA_OFFSET);
++
++	switch (md->pkt_type) {
++	case NSS_WIFI_VDEV_EXT_DATA_PKT_TYPE_MCBC_RX:
++	case NSS_WIFI_VDEV_MESH_EXT_DATA_PKT_TYPE_RX_MCAST_EXC:
++		rxcb = ATH11K_SKB_RXCB(skb);
++		rxcb->rx_desc = (struct hal_rx_desc *)skb->head;
++		rxcb->is_first_msdu = rxcb->is_last_msdu = true;
++		rxcb->is_continuation = false;
++		rxcb->is_mcbc = true;
++		atomic_inc(&ath11k_nss_rx_meshup);
++		ath11k_dp_rx_from_nss(arvif->ar, skb, napi);
++		break;
++	case NSS_WIFI_VDEV_MESH_EXT_DATA_PKT_TYPE_RX_SPL_PACKET:
++	case NSS_WIFI_VDEV_EXT_DATA_PKT_TYPE_MESH:
++	default:
++		dev_kfree_skb_any(skb);
++		break;
++	}
+ }
+ 
+ static void ath11k_nss_mesh_notify(struct ath11k_vif *arvif,
+@@ -2220,8 +2364,8 @@
+ 		 * printed nothing at all, on a table known to be populated
+ 		 * because add_success was climbing.
+ 		 */
+-		if (cmn->response == NSS_CMN_RESPONSE_ACK)
+-			ath11k_nss_mesh_path_table_print(arvif->ar->ab, msg);
++		/* Vendor 0002 does not check response here: measured 5, not ACK. */
++		ath11k_nss_mesh_path_table_print(arvif->ar->ab, msg);
+ 		break;
+ 	default:
+ 		break;
+@@ -2798,7 +2942,6 @@
+ {
+ 	struct ath11k_nss_soc *nss = &arvif->ar->ab->nss;
+ 	nss_tx_status_t status;
+-	nss_wifi_meshmgr_status_t mesh_status;
+ 
+ 	if (!arvif->nss.created || !nss->ctx)
+ 		return -ENODEV;
+@@ -2846,39 +2989,14 @@
+ 	 * climbed one per frame handed over, rx stayed at zero on both ends,
+ 	 * and the peer's NSS receive counters did not move.
+ 	 */
+-	if (ath11k_nss_is_mesh(arvif)) {
+-		if (!arvif->nss.mesh_up) {
+-			if (net_ratelimit())
+-				ath11k_warn(arvif->ar->ab,
+-					    "nss: mesh vdev %u is not up yet, dropping a frame\n",
+-					    arvif->vdev_id);
+-			/*
+-			 * Frames already gone are reported as sent, the way
+-			 * the length check above does: the caller frees what
+-			 * comes back with an error, and this one has.
+-			 */
+-			dev_kfree_skb_any(skb);
+-			return 0;
+-		}
+-
+-		if (!is_multicast_ether_addr(skb->data)) {
+-			/*
+-			 * A separate status type, not the vdev one: the
+-			 * manager's statuses are its own enum, and
+-			 * -Werror=enum-conversion says so at build time.  The
+-			 * vendor casts instead, which says the same thing less
+-			 * clearly.  Either way the caller only asks whether NSS
+-			 * took the frame.
+-			 */
+-			mesh_status = nss_wifi_meshmgr_tx_buf(arvif->nss.mesh_handle,
+-							      skb);
+-			if (mesh_status != NSS_WIFI_MESHMGR_SUCCESS)
+-				return -EIO;
+-
+-			return 0;
+-		}
+-	}
+-
++	/*
++	 * Vendor 0002: unless debug_mode is set, every frame goes to the link
++	 * vdev, mesh unicast included.  The manager's encap interface is a debug
++	 * path there, not the production one; path lookup and mesh encapsulation
++	 * are done in the firmware by the link vdev.  Sending unicast to
++	 * nss_wifi_meshmgr_tx_buf() here is what made the firmware's path table
++	 * the only possible source of a next hop, with nothing feeding it.
++	 */
+ 	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
+ 
+ 	if (status != NSS_TX_SUCCESS)
+@@ -2932,7 +3050,14 @@
+ 	 * registration into a failure.  There is no way to tell from here
+ 	 * whether it worked; the VDEV_CONFIGURE that follows is what reports.
+ 	 */
+-	nss_register_wifi_vdev_if(nss->ctx, ifnum,
++	if (ath11k_nss_is_mesh(arvif))
++		nss_register_wifi_vdev_if(nss->ctx, ifnum,
++				  ath11k_nss_mesh_link_vdev_data_cb,
++				  ath11k_nss_mesh_link_vdev_ext_cb,
++				  ath11k_nss_vdev_msg_cb,
++				  (struct net_device *)arvif->nss.ndev->ieee80211_ptr, 0);
++	else
++		nss_register_wifi_vdev_if(nss->ctx, ifnum,
+ 				  ath11k_nss_vdev_data_cb,
+ 				  ath11k_nss_vdev_ext_cb,
+ 				  ath11k_nss_vdev_msg_cb,
+@@ -3001,10 +3126,17 @@
+ 	 * firmware's defaults is how the encapsulation ends up as raw or
+ 	 * native-wifi while ath11k is handing it Ethernet.
+ 	 */
+-	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_ENCAP_TYPE_CMD,
+-			    ATH11K_NSS_ENCAP_TYPE, "ENCAP_TYPE");
+-	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_DECAP_TYPE_CMD,
+-			    ATH11K_NSS_DECAP_TYPE, "DECAP_TYPE");
++	if (ath11k_nss_is_mesh(arvif)) {
++		ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_ENCAP_TYPE_CMD,
++				    ATH11K_NSS_MESH_ENCAP_TYPE, "ENCAP_TYPE");
++		ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_DECAP_TYPE_CMD,
++				    ATH11K_NSS_MESH_DECAP_TYPE, "DECAP_TYPE");
++	} else {
++		ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_ENCAP_TYPE_CMD,
++				    ATH11K_NSS_ENCAP_TYPE, "ENCAP_TYPE");
++		ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_DECAP_TYPE_CMD,
++				    ATH11K_NSS_DECAP_TYPE, "DECAP_TYPE");
++	}
+ 	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_DROP_UNENC_CMD,
+ 			    0, "DROP_UNENC");
+ 

@@ -1,0 +1,141 @@
+From: mesh offload bring-up <nss@local>
+Subject: [PATCH] mac80211: rebuild the offloaded path table from ours
+
+A driver that keeps the mesh path table in firmware keeps it only as long as
+nothing rebuilds it.  Two things do, and neither is rare:
+
+  - the radio restarts (402 flushes our table so the paths get re-added);
+  - the offload handle is created after mac80211 has already resolved the
+    peer's path, which is the normal case at interface up: the plink comes up,
+    mac80211 resolves the next hop, and only then does the driver finish
+    registering the mesh link.  That ADD is issued to a table that does not
+    exist yet and is lost.
+
+What is left is a firmware table that is empty.  Every subsequent UPDATE for an
+entry that is not there fails, so the table never heals itself either, and the
+mesh forwards nothing while every counter on both sides reports a healthy link:
+
+  nss: mesh handle 15 up on phy0-mesh0, link 31
+  mesh plink: ESTAB, -19 dBm
+  nss_stats wifi_mesh: mp_not_found climbs, ra_lup_fail == sent_to_host ==
+                       rx_packets, and phy0-mesh0 rx_packets stays at 0
+
+ieee80211_mesh_path_offld_resync() walks both tables and issues a CMD_ADD for
+every active entry, so a driver can rebuild its copy from the authoritative one
+once its own side is ready.  It is a no-op unless the driver claims mesh NSS
+offload, which is the same condition drv_config_mesh_offload_path() checks.
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+index 4baa9dc..981638a 100644
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -7938,6 +7938,20 @@ void ieee80211s_update_metric_ppdu(struct ieee80211_hw *hw,
+  */
+ void mesh_nss_offld_proxy_path_exp_update(struct ieee80211_vif *vif, u8 *da,
+ 					  u8 *mesh_da, u32 time_diff);
++
++/**
++ * ieee80211_mesh_path_offld_resync - push the whole path table to the driver
++ * @vif: Mesh interface whose paths are to be pushed.
++ *
++ * A driver that keeps the path table in firmware loses it whenever its own
++ * table is rebuilt - on a radio restart, or when the offload handle is created
++ * after mac80211 had already resolved the peer's path.  The table it is left
++ * with is empty, every later UPDATE for an entry that is not there fails, and
++ * the mesh forwards nothing while every counter on both sides says it is up.
++ * This walks the tables mac80211 has and issues an ADD for each active entry,
++ * so the driver's copy can be rebuilt from the authoritative one.
++ */
++void ieee80211_mesh_path_offld_resync(struct ieee80211_vif *vif);
+ #else
+ static inline int
+ ieee80211_mesh_path_offld_change_notify(struct ieee80211_vif *vif,
+@@ -7958,6 +7972,10 @@ mesh_nss_offld_proxy_path_exp_update(struct ieee80211_vif *vif, u8 *da,
+ 				     u8 *mesh_da, u32 time_diff)
+ {
+ }
++
++static inline void ieee80211_mesh_path_offld_resync(struct ieee80211_vif *vif)
++{
++}
+ #endif
+ 
+ #endif /* MAC80211_H */
+diff --git a/net/mac80211/mesh_pathtbl.c b/net/mac80211/mesh_pathtbl.c
+index 392d5bb..336b72b 100644
+--- a/net/mac80211/mesh_pathtbl.c
++++ b/net/mac80211/mesh_pathtbl.c
+@@ -164,6 +164,73 @@ void mesh_nss_offld_path_update(struct mesh_path *mpath, bool is_mpath, u8 *old_
+ 				     &path);
+ }
+ 
++static void mesh_nss_offld_path_add(struct mesh_path *mpath, bool is_mpath)
++{
++	struct ieee80211_mesh_path_offld path = {0};
++	struct sta_info *next_hop;
++	struct ieee80211_sub_if_data *sdata = mpath->sdata;
++
++	path.metric = mpath->metric;
++	if (time_before(jiffies, mpath->exp_time))
++		path.exp_time = jiffies_to_msecs(mpath->exp_time - jiffies);
++
++	path.hop_count = mpath->hop_count;
++	path.flags = mpath->flags;
++	path.mesh_gate = mpath->is_gate;
++	if (is_mpath) {
++		ether_addr_copy(path.mesh_da, mpath->dst);
++	} else {
++		ether_addr_copy(path.mesh_da, mpath->mpp);
++		ether_addr_copy(path.da, mpath->dst);
++	}
++
++	rcu_read_lock();
++	next_hop = rcu_dereference(mpath->next_hop);
++	if (next_hop)
++		ether_addr_copy(path.next_hop, next_hop->addr);
++	rcu_read_unlock();
++
++	drv_config_mesh_offload_path(sdata->local, sdata,
++				     is_mpath ? IEEE80211_MESH_PATH_OFFLD_CMD_ADD_MPATH :
++						IEEE80211_MESH_PATH_OFFLD_CMD_ADD_MPP,
++				     &path);
++}
++
++/*
++ * Rebuild the driver's copy of the path table from ours.  Walking both tables
++ * under walk_lock and issuing the ADDs there is what mesh_nss_offld_path_update()
++ * already does for a single path, and the ADD itself is an asynchronous message
++ * to the offload engine, not a sleep.
++ */
++void ieee80211_mesh_path_offld_resync(struct ieee80211_vif *vif)
++{
++	struct ieee80211_sub_if_data *sdata = vif_to_sdata(vif);
++	struct mesh_table *tbl;
++	struct mesh_path *mpath;
++	struct hlist_node *n;
++	bool is_mpath;
++	int i;
++
++	if (!ieee80211_hw_check(&sdata->local->hw, SUPPORTS_MESH_NSS_OFFLOAD))
++		return;
++
++	for (i = 0; i < 2; i++) {
++		is_mpath = !i;
++		tbl = is_mpath ? &sdata->u.mesh.mesh_paths :
++				 &sdata->u.mesh.mpp_paths;
++
++		spin_lock_bh(&tbl->walk_lock);
++		hlist_for_each_entry_safe(mpath, n, &tbl->walk_head, walk_list) {
++			if (!(mpath->flags & MESH_PATH_ACTIVE))
++				continue;
++
++			mesh_nss_offld_path_add(mpath, is_mpath);
++		}
++		spin_unlock_bh(&tbl->walk_lock);
++	}
++}
++EXPORT_SYMBOL(ieee80211_mesh_path_offld_resync);
++
+ /**
+  * mesh_path_assign_nexthop - update mesh path next hop
+  *

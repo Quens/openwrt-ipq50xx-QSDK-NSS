@@ -232,6 +232,57 @@ jobs:
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
 
+      - name: Verify the vendor mesh port
+        run: |
+          set -e
+          P=$GITHUB_WORKSPACE/pzl8-nss
+          AP=$P/openwrt/tree/package/kernel/mac80211/patches/ath11k
+          SP=$P/openwrt/tree/package/kernel/mac80211/patches/subsys
+
+          # mac80211 hooks: vendor nss/mesh/0001 + 0001a + 0003, and
+          # nss-extra/mesh/999-992 (flush the offloaded paths on restart).
+          for f in 401-mac80211-add-mesh-offload-hooks.patch \
+                   402-mac80211-flush-mesh-paths-on-restart.patch \
+                   403-mac80211-mesh-offload-defaults.patch \
+                   404-mac80211-mesh-path-offload-resync.patch; do
+            test -f "$SP/$f" || { echo "::error::mac80211 hook $f is missing"; exit 1; }
+          done
+          for f in 998-*.patch 999-ath11k-nss-mesh-wire-up.patch \
+                   9991-*.patch 999P-*.patch 999Q-*.patch; do
+            ls $AP/$f >/dev/null 2>&1 || { echo "::error::mesh patch $f is missing"; exit 1; }
+          done
+
+          # The learning loop vendor 0002 closes: a frame the firmware had no
+          # path for goes back out the mesh netdev, so mac80211 resolves the
+          # path and emits a PREQ.  Every earlier port delivered it to the
+          # bridge instead, which is why the firmware's table stayed empty.
+          grep -qF 'NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC' $AP/999Q-*.patch ||
+            { echo "::error::999Q does not handle MPATH_NOT_FOUND_EXC"; exit 1; }
+          grep -qE '^\+[[:space:]]*dev_queue_xmit\(skb\);' $AP/999Q-*.patch ||
+            { echo "::error::999Q never sends the exception back out the mesh netdev"; exit 1; }
+          grep -qF 'NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE' $AP/999Q-*.patch ||
+            { echo "::error::999Q reads the vdev metadata instead of the encap ext metadata"; exit 1; }
+
+          # "Tx/Rx data path on mesh link vap uses native wifi format".
+          grep -qF 'ATH11K_NSS_MESH_ENCAP_TYPE' $AP/999Q-*.patch ||
+            { echo "::error::999Q leaves the mesh link in Ethernet format"; exit 1; }
+          grep -qF 'dma_unmap_single(ab->dev, virt_to_phys(skb->head)' $AP/999Q-*.patch ||
+            { echo "::error::999Q reads pkt_type without unmapping the metadata"; exit 1; }
+          grep -qF 'ieee80211_ptr' $AP/999Q-*.patch ||
+            { echo "::error::999Q registers the link callbacks against the netdev, not the wdev"; exit 1; }
+          grep -qF 'ath11k_dp_rx_from_nss' $AP/999P-*.patch ||
+            { echo "::error::999P has no way back into mac80211"; exit 1; }
+
+          # Production TX is the link vdev for every frame.  The manager's
+          # encap interface is a debug_mode path in vendor 0002.
+          if grep -q '^+.*nss_wifi_meshmgr_tx_buf' $AP/999Q-*.patch; then
+            echo "::error::999Q still sends unicast through the mesh manager"
+            exit 1
+          fi
+          grep -qF 'cm->len < sizeof(*dump)' $AP/999Q-*.patch ||
+            { echo "::error::999Q walks the firmware's num_entries without bounding it"; exit 1; }
+          echo "  ok   the mesh port follows vendor 0002"
+
       - name: Verify the expected packages are selected
         run: |
           cd openwrt

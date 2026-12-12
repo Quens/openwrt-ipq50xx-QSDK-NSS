@@ -1,0 +1,63 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: give the mesh exceptions a way back into mac80211
+
+Vendor 0002 carries ath11k_dp_rx_from_nss() in dp_rx.c: the mesh link vdev's
+special data callback hands group-addressed exceptions back through the same
+header handlers a normal REO delivery uses, so mac80211 sees a mesh frame and
+learns its proxy path.  This is that half of the vendor arrangement, kept
+separate from the callbacks in nss.c so the two can be checked independently.
+
+diff --git a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net/wireless/ath/ath11k/dp_rx.c
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -2656,6 +2656,38 @@
+ 	}
+ }
+ 
++/*
++ * Deliver a frame NSS excepted back to us.
++ *
++ * These never went through the host's reorder or ring code, so the rxcb has
++ * neither a descriptor of its own nor the aggregation flags that code would
++ * have set.  The firmware leaves an ath11k rx descriptor in the headroom of
++ * the buffer it hands back, and the caller points rxcb->rx_desc at it - the
++ * same descriptor an on-path frame would have had, which is what makes the
++ * standard status extraction work here.
++ *
++ * This only holds for a vdev the firmware treats as native wifi: there the
++ * frame is handed back still carrying its 802.11 header and the descriptor
++ * describes it.  On an Ethernet vdev the same headroom holds nothing of the
++ * kind, and reading a status out of it hands mac80211 a frame it then parses
++ * at an offset that was never there.
++ */
++void ath11k_dp_rx_from_nss(struct ath11k *ar, struct sk_buff *msdu,
++			   struct napi_struct *napi)
++{
++	struct ieee80211_rx_status rx_status = {0};
++	struct ath11k_skb_rxcb *rxcb;
++
++	rxcb = ATH11K_SKB_RXCB(msdu);
++
++	ath11k_dp_rx_h_ppdu(ar, rxcb->rx_desc, &rx_status);
++	ath11k_dp_rx_h_mpdu(ar, msdu, rxcb->rx_desc, &rx_status);
++
++	rx_status.flag |= RX_FLAG_SKIP_MONITOR | RX_FLAG_DUP_VALIDATED;
++
++	ath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rx_status);
++}
++
+ int ath11k_dp_process_rx(struct ath11k_base *ab, int ring_id,
+ 			 struct napi_struct *napi, int budget)
+ {
+diff --git a/drivers/net/wireless/ath/ath11k/dp_rx.h b/drivers/net/wireless/ath/ath11k/dp_rx.h
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.h
+@@ -112,4 +112,8 @@
+ 
+ int ath11k_dp_rx_crypto_mic_len(struct ath11k *ar, enum hal_encrypt_type enctype);
+ 
++/* deliver a frame NSS excepted back, using the descriptor it left in the headroom */
++void ath11k_dp_rx_from_nss(struct ath11k *ar, struct sk_buff *msdu,
++			   struct napi_struct *napi);
++
+ #endif /* ATH11K_DP_RX_H */

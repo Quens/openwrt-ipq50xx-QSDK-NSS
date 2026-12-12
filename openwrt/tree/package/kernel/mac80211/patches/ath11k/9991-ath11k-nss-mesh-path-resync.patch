@@ -1,0 +1,240 @@
+From: mesh offload bring-up <nss@local>
+Subject: [PATCH] ath11k: read the firmware's path table back, and refill it
+
+The mesh link comes up, the plink reads ESTAB at -17 dBm, both APs serve
+clients, and nothing is forwarded.  Measured on two boards, with the cable
+between them down and the destination a mesh address so nothing but the
+manager can route it:
+
+  phy0-mesh0 on the far end receives nothing at all
+  nss_stats wifi_mesh, sender:
+      rx_packets       47   frames handed to the manager            (+5)
+      mp_not_found     42   no mesh path for that destination
+      mpp_not_found    43   no proxy path either
+      ra_lup_fail      43   no receiver address in the AST
+      sent_to_host     43   every one of them handed back to us
+      add_success       5   paths the firmware says it accepted
+
+so the firmware holds paths and still finds none of them, and the two tables
+disagree about something that no counter names.  Meanwhile mac80211's table
+has that exact path, resolved, next hop and all.
+
+The reason the firmware's copy is not the same table is the order of a normal
+bring-up: mac80211 resolves the peer's path as soon as the plink is up, and
+the offload handle is created after that, so that ADD was issued to a manager
+that did not exist yet.  An UPDATE for an entry that was never added does not
+create it either, so the firmware's table is whatever it managed to collect
+from events after the fact - five entries, three of them paths mac80211 has
+since marked unresolved.
+
+So on the way up, once the handle is up, the table is pushed again from
+mac80211 (ieee80211_mesh_path_offld_resync, 404) and then read back.  The dump
+is what makes this diagnosable at all: "the firmware has the paths and will
+not forward them" and "the firmware never got the paths" are the same two
+dmesg lines from the link's point of view, and they need opposite fixes.
+
+  nss: mesh handle 15 up on phy0-mesh0, link 31
+  nss: firmware path table holds 3 entries
+  nss:   dst 12:9f:4f:d4:4e:20 via 12:9f:4f:d4:4e:20 flags 0x11 hops 1 ...
+
+The reply is a data message on the mesh handle, not an ACK, so it arrives on
+the callback the handle was registered with and is handled there; the callback
+that can be passed to a dump request only ever sees the command's own answer,
+which is why the sync form is used and no callback is passed to it.
+
+nss_mesh_debug does the same two things on demand, without an interface
+bounce: 1 dumps, 2 pushes, 3 pushes and then dumps.  That is how the table can
+be looked at after a minute of traffic rather than only at boot.
+
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+index ccd8d10..09afef1 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -1950,14 +1950,71 @@ static u8 ath11k_nss_mesh_path_flags_to_host(u8 flags)
+  * two tables disagree - but it is not worth a warning per frame, so it goes to
+  * the debug log.
+  */
++/*
++ * The firmware's own copy of the path table, printed as it arrives.
++ *
++ * This is the difference between two failures that look identical from the
++ * outside: a manager that has the paths and will not forward them, and a
++ * manager that never got them.  Both leave the link ESTAB at -19 dBm, the
++ * handle up, and mp_not_found climbing, so the table itself has to be looked
++ * at rather than inferred from counters.
++ */
++static void ath11k_nss_mesh_path_table_print(struct ath11k_base *ab,
++					     struct nss_wifi_mesh_msg *mmsg)
++{
++	struct nss_wifi_mesh_path_table_dump *dump = &mmsg->msg.mpath_table_dump;
++	struct nss_wifi_mesh_path_dump_entry *entry;
++	u32 i, entries;
++
++	/* num_entries is the firmware's; do not walk past the message. */
++	entries = dump->num_entries;
++	if (entries > 64)
++		entries = 64;
++
++	ath11k_info(ab, "nss: firmware path table holds %u entr%s%s\n",
++		    dump->num_entries, dump->num_entries == 1 ? "y" : "ies",
++		    dump->more_events ? ", more pending" : "");
++
++	for (i = 0; i < entries; i++) {
++		entry = &dump->path_entry[i];
++		ath11k_info(ab,
++			    "nss:   dst %pM via %pM flags 0x%02x hops %u metric %u link %u\n",
++			    entry->dest_mac_addr, entry->next_hop_mac_addr,
++			    entry->flags, entry->hop_count, entry->metric,
++			    entry->link_vap_id);
++	}
++}
++
+ static void ath11k_nss_mesh_msg_cb(void *app_data, struct nss_cmn_msg *msg)
+ {
+ 	struct ath11k_base *ab = app_data;
+ 
+-	if (msg->response != NSS_CMN_RESPONSE_ACK)
++	/*
++	 * A dump reply is not an ACK: its payload is the table, and it arrives
++	 * on this callback because this is the one the handle was registered
++	 * with.  It has to be handled before the rejection check below, which
++	 * would otherwise report it as a rejected message.
++	 */
++	if (msg->type == NSS_WIFI_MESH_MSG_PATH_TABLE_DUMP &&
++	    msg->response == NSS_CMN_RESPONSE_ACK) {
++		ath11k_nss_mesh_path_table_print(ab,
++						 (struct nss_wifi_mesh_msg *)msg);
++		return;
++	}
++
++	if (msg->response != NSS_CMN_RESPONSE_ACK) {
+ 		ath11k_dbg(ab, ATH11K_DBG_BOOT,
+ 			   "nss: mesh msg type %u rejected, response %u error %u\n",
+ 			   msg->type, msg->response, msg->error);
++	} else if (msg->error) {
++		/*
++		 * Accepted and still an error: this is how a path add can be
++		 * acknowledged and not land.  The counter calls it a success
++		 * either way, so the number has to be read here.
++		 */
++		ath11k_warn(ab, "nss: mesh msg type %u accepted with error %u\n",
++			    msg->type, msg->error);
++	}
+ }
+ 
+ /* Frames the firmware excepts to the host, on the mesh netdev they belong to. */
+@@ -2151,11 +2208,94 @@ static void ath11k_nss_mesh_event_cb(void *app_data, struct nss_cmn_msg *cmn)
+ 	case NSS_WIFI_MESH_MSG_PROXY_PATH_UPDATE:
+ 		ath11k_nss_mesh_proxy_update(arvif, msg);
+ 		break;
++	case NSS_WIFI_MESH_MSG_PATH_TABLE_DUMP:
++		/*
++		 * The table arrives as a data message on this callback, the one
++		 * the handle was registered with - not on the per-command
++		 * callback handed to the dump request, which only ever sees that
++		 * command's own ACK.  Measured: with the case only in the
++		 * per-command callback, the dump request returned success and
++		 * printed nothing at all, on a table known to be populated
++		 * because add_success was climbing.
++		 */
++		if (cmn->response == NSS_CMN_RESPONSE_ACK)
++			ath11k_nss_mesh_path_table_print(arvif->ar->ab, msg);
++		break;
+ 	default:
+ 		break;
+ 	}
+ }
+ 
++/* ---- NSS -> host: what the firmware's path table actually holds ---- */
++
++/*
++ * Ask the manager for its path table.
++ *
++ * The reply is not an ACK, it is a data message on the mesh handle, and it is
++ * delivered to the callback the handle was registered with - the one that is
++ * already here for path refresh and not-found events.  The callback that can be
++ * passed to the dump request only ever sees the command's own ACK/NACK, so
++ * there is nothing to gain by passing one; the sync form is used instead, which
++ * is what the vendor driver does.
++ */
++static void ath11k_nss_mesh_dump(struct ath11k_vif *arvif)
++{
++	nss_wifi_meshmgr_status_t status;
++
++	if (!arvif->nss.mesh_up)
++		return;
++
++	status = nss_wifi_meshmgr_dump_mesh_path_sync(arvif->nss.mesh_handle);
++	if (status != NSS_WIFI_MESHMGR_SUCCESS)
++		ath11k_warn(arvif->ar->ab,
++			    "nss: mesh path dump request refused (%d)\n", status);
++}
++
++/*
++ * Both halves on demand, for the case the boot-time dump does not cover: the
++ * table as it looks after a minute of traffic, and a push that does not need
++ * an interface bounce.
++ *
++ *   echo 1 > /sys/module/ath11k/parameters/nss_mesh_debug   # dump
++ *   echo 2 > ...                                            # push
++ *   echo 3 > ...                                            # push, then dump
++ */
++static int ath11k_nss_mesh_debug_set(const char *val,
++				     const struct kernel_param *kp)
++{
++	unsigned int mode;
++	int ret, i;
++
++	ret = kstrtouint(val, 0, &mode);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ATH11K_NSS_MAX_VDEVS; i++) {
++		struct ath11k_vif *arvif = READ_ONCE(ath11k_nss_vdev_owner[i]);
++
++		if (!arvif || !ath11k_nss_is_mesh(arvif))
++			continue;
++		if (mode & 2)
++			ieee80211_mesh_path_offld_resync(arvif->vif);
++		if (mode & 1)
++			ath11k_nss_mesh_dump(arvif);
++	}
++
++	return 0;
++}
++
++static unsigned int ath11k_nss_mesh_debug_value;
++
++static const struct kernel_param_ops ath11k_nss_mesh_debug_ops = {
++	.set = ath11k_nss_mesh_debug_set,
++	.get = param_get_uint,
++};
++
++module_param_cb(nss_mesh_debug, &ath11k_nss_mesh_debug_ops,
++		&ath11k_nss_mesh_debug_value, 0644);
++MODULE_PARM_DESC(nss_mesh_debug,
++		 "1 = dump the firmware mesh path table, 2 = push mac80211's copy of it, 3 = both");
++
+ /* ---- host -> NSS: the path table as mac80211 has it ---- */
+ 
+ static int ath11k_nss_mesh_mpath_add(struct ath11k_vif *arvif,
+@@ -2590,6 +2730,19 @@ static void ath11k_nss_mesh_up(struct ath11k_vif *arvif)
+ 		    arvif->nss.mesh_handle,
+ 		    arvif->nss.ndev ? arvif->nss.ndev->name : "(none)",
+ 		    arvif->nss.if_num);
++
++	/*
++	 * This is the first moment an ADD can land.  mac80211 resolves the
++	 * peer's path as soon as the plink comes up, which is before the
++	 * manager exists, so that ADD went to nothing; every later UPDATE for
++	 * an entry that was never added fails too, and the firmware keeps
++	 * forwarding nothing while the link looks perfect from outside.  Push
++	 * the table again now that there is something to push it to, then read
++	 * back what the firmware ended up with - the two lines together are
++	 * the whole diagnosis.
++	 */
++	ieee80211_mesh_path_offld_resync(arvif->vif);
++	ath11k_nss_mesh_dump(arvif);
+ }
+ 
+ /*

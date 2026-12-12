@@ -1,0 +1,132 @@
+# 从 openwrt-nss-edma 高还原移植 NSS mesh（verify/mesh-vendor-port）
+
+对照对象：`kuncy7/openwrt-nss-edma`，分支 `c3po-tag-8021q`。
+基线：本仓库 `main` = `3d5e554`（**没有任何 mesh 补丁，CI 里也没有 mesh 断言**）。
+
+## 一、为什么重来，而不是继续叠补丁
+
+`mesh` 分支有 36 个 mesh 提交、32 个 `ath11k/999*` 补丁、CI 里 276 处 `999` 断言。
+那套树的 `nss.c` 是 5248 行，vendor 0002 的最终 `nss.c` 约 3900 行 —— 我们比 vendor
+**多出 1300 行诊断与自创分支**，而关键闭环反而没了：
+
+| 现象 | 上次的处理 | vendor 0002 的答案 |
+| --- | --- | --- |
+| 固件路径表恒空 | 开异常（9997/9998）、手工种 mpp（9996）、镜像表（999F/405） | `MPATH_NOT_FOUND_EXC` 帧经 `dev_queue_xmit()` 回 mesh 口 → PREQ → ADD |
+| 异常帧不进来 | 改送桥（999E）、删 999D | 先 `dma_unmap_single()` 再读 `pkt_type`，link vdev 用专属回调 |
+| 帧头地址不对 | `999I` 在驱动里做 802.11→802.3 转换 | link vdev 设成 native wifi，固件自己读 802.11 头 |
+| 看不到表 | 加 module param 触发 dump | dump 应答不查 response，且按 `cm->len` 夹 `num_entries` |
+
+`999D` 曾经就是 vendor 的闭环，被 `cb517f0` 依据一次实测（异常帧没上送）删掉了 ——
+而那次实测失败的原因是**前置条件没接上**（native wifi、metadata unmap、专属回调），
+不是闭环本身错。于是形成"补一个诊断 → 测一次 → 再补一个"的循环。
+
+**这次的做法：从干净基线出发，一次把 vendor 0002 的整个收发架构接对，不叠诊断层。**
+
+## 二、vendor 的架构（0002 原文 + 源码）
+
+0002 的 Subject 是纲领：
+
+> - Tx/Rx data path on mesh link vap uses **native wifi format**
+> - Mesh obj vap handles packets in **ether format**. No Tx on Mesh obj vap is expected
+>   as packets transmitted in slow path is supposed to be encapsulated in 802.11 format.
+
+四种回调、两套元数据、一条生产发送路径：
+
+| 回调（vendor 0002） | 元数据 | 动作 |
+| --- | --- | --- |
+| `ath11k_nss_mesh_obj_vdev_data_receive` | `nss_wifi_mesh_per_packet_metadata`（PRE_HEADER_80211） | `ath11k_nss_deliver_rx(vif, skb, true, 0, napi)` → 桥 |
+| `ath11k_nss_mesh_obj_ext_data_callback` | **`nss_wifi_mesh_encap_ext_pkt_metadata`**（`head + 4`） | `MPATH_NOT_FOUND_EXC` → `eth_type_trans()` + `dev_queue_xmit()`；其余丢弃 |
+| `ath11k_nss_mesh_link_vdev_data_receive` | 无 | `/* data callback for mesh link vap is not expected */` 全丢 |
+| `ath11k_nss_mesh_link_vdev_special_data_receive` | `nss_wifi_vdev_per_packet_metadata` | **`dma_unmap_single(ab->dev, virt_to_phys(skb->head), metadata_len, DMA_FROM_DEVICE)`** 后读 `pkt_type`；14/16 → 填 rxcb → `ath11k_dp_rx_from_nss()`；15/2 丢弃 |
+
+0002 补丁说明里专门记了那行 unmap 的理由：*"nss-drv unmaps only the payload, so
+pkt_type was read from stale cache lines"*。少这一行，异常帧的分类就是随机的。
+
+初始化顺序（`ath11k_nss_vdev_alloc` 的 MESH_POINT 分支）：
+
+1. `ath11k_nss_mesh_vdev_alloc()` —— 分配 `NSS_DYNAMIC_INTERFACE_TYPE_VAP` 作 link vdev
+2. `ath11k_nss_vdev_alloc()` / `ath11k_nss_vdev_configure()` —— 配置 link vdev（含 native wifi）
+3. `nss_register_wifi_vdev_if()` —— **专属回调 + `(struct net_device *)netdev->ieee80211_ptr`**
+4. `ath11k_nss_mesh_alloc_register()` —— config msg（ttl / `mpath_refresh_time=1000` /
+   `mpp_mode=INDEPENDENT_NSS` / `block_mesh_forwarding=0` / `local_mac_addr`）+
+   `nss_wifi_meshmgr_if_create_sync()` 建 encap/decap 两节点和三个回调
+5. `ath11k_nss_mesh_obj_assoc_link_vap()` —— `nss_wifi_meshmgr_assoc_link_vap_sync()`
+6. `NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD = 1`
+7. `timer_setup(mpp_expiry_timer)` + 2 s 首跑、之后 60 s
+
+能力协商在 SoC 初始化时发 `NSS_WIFILI_SEND_MESH_CAPABILITY_INFO`，`response != EMSG`
+即 `mesh_nss_offload_enabled`。vdev up/down 调 `nss_wifi_meshmgr_if_up/down()`。
+发送侧：除 AP_VLAN 外**全部** `nss_wifi_vdev_tx_buf()`；`nss_wifi_meshmgr_tx_buf()`
+只在 `ab->nss.debug_mode` 下用。
+
+**学习闭环**（这次最关键的因果链，也解释了 `999-992` 里"固件表空了要重建"的说法）：
+
+```
+固件查不到路径 → MPATH_NOT_FOUND_EXC 上送 mesh obj ext 回调
+  → eth_type_trans + dev_queue_xmit 回 mesh netdev
+  → mac80211 ieee80211_xmit() → mesh_nexthop_resolve() → PREQ
+  → HWMP 学到路径 → 0001/401 的 config_mesh_offload_path(ADD)
+  → nss_wifi_meshmgr_mesh_path_add_sync() → 固件表有条目了
+```
+
+## 三、本分支的补丁集（13 个 ath11k + 4 个 subsys，其中 mesh 只有 6 个）
+
+| 补丁 | 对应 vendor | 内容 |
+| --- | --- | --- |
+| `subsys/401` | `nss/mesh/0001` + `0001a` + `0003` | offload 钩子、change_notify、proxy exp update、fast-xmit RCU |
+| `subsys/402` | `nss-extra/mesh/999-992`、`nss-extra/subsys/999-931` | 重启时 flush 主机路径表 |
+| `subsys/403` / `404` | `0001` | mesh 默认值、resync |
+| `ath11k/998` | `0002` 主体骨架 | 7 类事件 + 6 类反向下发 + `if_create_sync` + `assoc_link_vap_sync` + `if_up/down` + config msg |
+| `ath11k/999` | `0002` 的 vdev 配置 | `vap_ext_mode = WIFI_VDEV_EXT_MODE_MESH_LINK`、opmode |
+| `ath11k/9991` | `0002` 的 dump 请求 | 接口起来后请求一次路径表 |
+| **`ath11k/999P`** | `199-003` / `0002` 的 `dp_rx.c` | `ath11k_dp_rx_from_nss()`：异常帧回 mac80211 的入口 |
+| **`ath11k/999Q`** | `0002` 的四类回调 + native wifi + TX + dump 应答 | 一次性接对的收发架构，见下 |
+
+`999Q` 具体做九件事：native wifi 常量（encap/decap = 1）；rxstats 三个可观测字段；
+mesh obj ext 回调按 `nss_wifi_mesh_encap_ext_pkt_metadata` 处理 `MPATH_NOT_FOUND_EXC` 并
+`dev_queue_xmit()`；link vdev 专属 data/ext 回调（含 `dma_unmap_single`、14/16 →
+`ath11k_dp_rx_from_nss`）；注册时传 `ieee80211_ptr` + 专属回调；vdev 配置按 mesh 选
+native wifi；TX 生产路径去掉 meshmgr 分支；dump 应答不查 response；`num_entries`
+按 `cm->len` 夹。
+
+## 四、明确不做的事（上次的自创机制，vendor 都没有）
+
+`nss_mesh_exc_mask` 自动下发异常（9997）、`nss_mesh_exc_dest`（9998）、
+`nss_mesh_tx_mode`（9993）、`9992` 注入 mac80211、`999E` 组播改送桥、
+`999F`/`405` 路径表镜像、`999I` 驱动内 802.11→802.3 转换、`999K` 退役主机表、
+`999G`/`999H`/`999N` 全套 debugfs 与 trace、`999A` 的 mpp 手工播种。
+
+vendor 的异常只在 debugfs 手工开，运行路径里默认全关；表由固件学、事件上报、
+60 s 老化维持。把这些拿掉不是省略，而是**回到 vendor 的因果链**。
+
+## 五、保留的偏差（有意的，且要写明）
+
+1. **NSS 接口层仍是本仓库的 `991`**（`nss_wifili_probe.ko` bring-up 序列的转写），
+   不是 vendor 的 `199-002`（89 KB，QCA 原版 driver interface）。两者的 `nss.c`
+   不同源：vendor 有 `ath11k_dp_tx_get_encap_type()` / `ath11k_nss_tx_encap_nwifi()`，
+   我们没有。但 991 的 WIFILI ring 交接、AP/STA offload 已经实测可用，替换它要连带
+   重做整个 NSS 栈（vendor `nss/ath11k/` 有 75 个补丁），风险远大于收益。
+2. **`CPTCFG_ATH11K_NSS_MESH_SUPPORT` 编译开关**没有搬，本分支始终编入 mesh offload；
+   vendor 的 `debug_mode` 对照路径也不做。
+3. **`debug_nss.c` 整套 debugfs**没搬（925 行），观测靠 `nss_rxstats` 的
+   `meshext/meshup/meshlost` 与 `nss_stats wifi_mesh`。
+4. **60 s `mpp_expiry_timer` 老化**这一轮没搬：它解决的是 10 分钟后主机 mpp 单方面
+   过期，不影响首轮几分钟内的实机判据；若数据面通了再单独补。
+5. `wifili_event_receive()` 的 `EMSG` 告警、`0001` 的 `mpp_mode` 旋钮未搬。
+
+## 六、实机验收判据
+
+刷两台 `h3c,magic-rc3000-v2`（先 `.2` 再 `.1`，`.1` 用 `setsid` 分离，约 130 s 回来），
+`.1` 断 `eth1` 后：
+
+| 判据 | vendor 路径应有的结果 |
+| --- | --- |
+| `.1` → `.2` ping | 从"全丢"变 10/10；`-s 1400` 20/20 |
+| 固件路径表 | `nss_stats wifi_mesh` 的 `mp_not_found` 停涨、`add_success` 增长；`path table` 有对端条目 |
+| `nss_rxstats` | `meshup`（link ext → mac80211）随广播/ARP 增长，`meshlost` 保持 0 |
+| `iw dev phy0-mesh0 mpath dump` | mac80211 学到 `ACTIVE` 路径（由 PREQ/PREP 触发，不是手工种） |
+| 桥告警 | 不再出现 `own address as source address` |
+| 反向 | `.1` `InEchoReps` 增长 |
+
+纯主机基线（`mask=2`）已实测 10/10、1400 B 20/20、1472 B 5/5，所以射频、plink、
+桥、wpad 全部排除；任何失败都只可能在这套卸载实现里。
