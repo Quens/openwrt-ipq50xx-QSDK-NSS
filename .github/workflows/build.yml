@@ -275,11 +275,16 @@ jobs:
 
           # Production TX is the link vdev for every frame.  The manager's
           # encap interface is a debug_mode path in vendor 0002.
-          if grep -q '^+.*nss_wifi_meshmgr_tx_buf' $AP/999Q-*.patch; then
+          # Code lines only: the patch prose mentions the manager's encap
+          # interface when it explains why it is gone, and a bare '^+.*' grep
+          # reads that comment as a call site.
+          if grep -qE '^\+[[:space:]]*[a-zA-Z_].*nss_wifi_meshmgr_tx_buf\(' $AP/999Q-*.patch; then
             echo "::error::999Q still sends unicast through the mesh manager"
             exit 1
           fi
-          grep -qF 'cm->len < sizeof(*dump)' $AP/999Q-*.patch ||
+          grep -qE '^-[[:space:]]*mesh_status = nss_wifi_meshmgr_tx_buf\(' $AP/999Q-*.patch ||
+            { echo "::error::999Q did not remove the manager's transmit branch"; exit 1; }
+          grep -qF 'cm.len < sizeof(*dump)' $AP/999Q-*.patch ||
             { echo "::error::999Q walks the firmware's num_entries without bounding it"; exit 1; }
           echo "  ok   the mesh port follows vendor 0002"
 
