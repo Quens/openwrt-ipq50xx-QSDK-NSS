@@ -320,6 +320,20 @@ jobs:
             { echo "::error::NSS_CFLAGS no longer adds the qca-nss-clients headers"; exit 1; }
           grep -q 'kmod-qca-nss-drv-wifi-meshmgr' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
             { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
+
+          # 998 reads ab->nss.mesh_nss_offload_enabled in three places and
+          # advertises SUPPORTS_MESH_NSS_OFFLOAD from it.  The flag and the
+          # firmware capability query that sets it live in 991 on the mesh
+          # branch; a clean-baseline 991 compiles but leaves 998 referring
+          # to a member that does not exist (build 48936613602, 06:27Z).
+          grep -qF 'bool mesh_nss_offload_enabled;' $AP/991-*.patch ||
+            { echo "::error::991 no longer defines the mesh offload flag 998 reads"; exit 1; }
+          grep -qF 'static int ath11k_nss_query_mesh_capability' $AP/991-*.patch ||
+            { echo "::error::991 has no mesh capability query to set the flag"; exit 1; }
+          grep -qF 'ab->nss.mesh_nss_offload_enabled =' $AP/991-*.patch ||
+            { echo "::error::991 never records the firmware capability reply"; exit 1; }
+          grep -qF '(void)ath11k_nss_query_mesh_capability(ab);' $AP/991-*.patch ||
+            { echo "::error::991 never asks the firmware about mesh offload"; exit 1; }
           echo "  ok   the mesh port follows vendor 0002"
 
       - name: Verify the expected packages are selected

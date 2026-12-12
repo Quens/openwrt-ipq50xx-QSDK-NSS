@@ -2200,7 +2200,7 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +EXPORT_SYMBOL(ath11k_nss_dp_htt_refill_setup);
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath11k/nss.h
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,282 @@
 +/* SPDX-License-Identifier: BSD-3-Clause-Clear */
 +/*
 + * The NSS wifili offload, inside the driver.
@@ -2331,6 +2331,12 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +struct ath11k_nss_soc {
 +	/* the handover completed and NSS owns this SoC's data path */
 +	bool enabled;
++
++	/*
++	 * The firmware answered NSS_WIFILI_SEND_MESH_CAPABILITY_INFO without
++	 * EMSG.  mac80211 only gets SUPPORTS_MESH_NSS_OFFLOAD when this is set.
++	 */
++	bool mesh_nss_offload_enabled;
 +
 +	/* wifili interface: internal, or one of the external ones */
 +	int if_num;
@@ -2479,7 +2485,7 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +#endif /* ATH11K_NSS_H */
 --- /dev/null
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
-@@ -0,0 +1,2313 @@
+@@ -0,0 +1,2381 @@
 +// SPDX-License-Identifier: BSD-3-Clause-Clear
 +/*
 + * NSS wifili offload for ath11k.  See nss.h for why this is here.
@@ -3104,6 +3110,17 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +		return;
 +
 +	ab = ath11k_nss_ab_of_ifnum(msg->cm.interface);
++
++	/*
++	 * The capability reply carries no usable payload on every firmware
++	 * line; the response itself is the verdict, as in the vendor driver.
++	 */
++	if (msg->cm.type == NSS_WIFILI_SEND_MESH_CAPABILITY_INFO) {
++		if (ab)
++			ab->nss.mesh_nss_offload_enabled =
++				msg->cm.response != NSS_CMN_RESPONSE_EMSG;
++		return;
++	}
 +
 +	if (ath11k_nss_msg_is_event(msg)) {
 +		if (!ab)
@@ -4158,10 +4175,28 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +		if (ieee80211_is_data(h11->frame_control) &&
 +		    skb->len >= hl + sizeof(snap) &&
 +		    !memcmp(skb->data + hl, snap, sizeof(snap))) {
++			enum nl80211_iftype iftype = NL80211_IFTYPE_STATION;
++
++			/*
++			 * ieee80211_data_to_8023_exthdr() rejects a frame whose
++			 * ToDS/FromDS bits do not belong to the interface type it
++			 * is handed, and the caller below turns that -1 into a
++			 * silent drop no counter records.  A client's uplink
++			 * arrives ToDS and wants AP; a mesh peer's frame arrives
++			 * FromDS - the firmware fills the header with the far end
++			 * as the source BSSID - and wants STATION.  Handing AP to
++			 * both is why every mesh frame vanished: ext rose, up never
++			 * moved, and nothing reached the bridge.
++			 */
++			if ((h11->frame_control &
++			     cpu_to_le16(IEEE80211_FCTL_TODS |
++					 IEEE80211_FCTL_FROMDS)) ==
++			    cpu_to_le16(IEEE80211_FCTL_TODS))
++				iftype = NL80211_IFTYPE_AP;
++
 +			if (ieee80211_data_to_8023_exthdr(skb, NULL,
 +							  dev->dev_addr,
-+							  NL80211_IFTYPE_AP,
-+							  0, false)) {
++							  iftype, 0, false)) {
 +				dev_kfree_skb_any(skb);
 +				return;
 +			}
@@ -4627,6 +4662,37 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +	return 0;
 +}
 +
++/*
++ * Ask the firmware whether 802.11s is offloaded at all.  The vendor driver
++ * does this from ath11k_nss_init(); here the equivalent point is the setup
++ * path, before ath11k_mac_register() reads the flag.  A failure or a timeout
++ * leaves the cached verdict false: that only takes mesh off NSS, everything
++ * else handed over here stays as it was.
++ */
++static int ath11k_nss_query_mesh_capability(struct ath11k_base *ab)
++{
++	struct nss_wifili_msg *msg;
++	nss_tx_status_t status;
++
++	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
++	if (!msg)
++		return -ENOMEM;
++
++	nss_wifili_msg_init(msg, ab->nss.if_num,
++			    NSS_WIFILI_SEND_MESH_CAPABILITY_INFO,
++			    sizeof(struct nss_wifili_mesh_capability_info),
++			    ath11k_nss_event_cb, ab);
++	status = nss_wifili_tx_msg_sync(ab->nss.ctx, msg);
++	kfree(msg);
++
++	if (status != NSS_TX_SUCCESS) {
++		ath11k_warn(ab, "nss: mesh capability query failed (%d)\n", status);
++		return -EIO;
++	}
++
++	return 0;
++}
++
 +int ath11k_nss_setup(struct ath11k_base *ab)
 +{
 +	struct ath11k_nss_soc *nss = &ab->nss;
@@ -4703,6 +4769,14 @@ Diagnostic aid for bring-up, not for shipping as-is.
 +	ret = ath11k_nss_send_init(ab, info);
 +	if (ret)
 +		goto unregister;
++
++	/*
++	 * Ask before registering mac80211.  The query is deliberately not
++	 * fatal: firmware without mesh offload still gets the rest of the
++	 * data path, and its mesh simply stays on the host.
++	 */
++	nss->mesh_nss_offload_enabled = false;
++	(void)ath11k_nss_query_mesh_capability(ab);
 +
 +	for (i = 0; i < ATH11K_NSS_MAX_PDEV; i++) {
 +		ret = ath11k_nss_send_pdev_init(ab, info, i);

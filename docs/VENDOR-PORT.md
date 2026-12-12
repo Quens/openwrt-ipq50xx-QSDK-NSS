@@ -351,3 +351,28 @@ make[1]: *** [package/Makefile:188: package/kernel/mac80211/compile] Error 1
 
 **本地复核**：YAML 可解析；`assert_local.sh` 全部通过；15 个 ath11k 补丁重放后
 `nss.c` 与上一轮字节一致；`999S` 在重建的 `nss_export.c` 上仍可干净应用。
+
+## 构建 `48936613602` 失败根因与修复（14:28–14:32）
+
+**症状**：step 14 Build 在 06:27Z（14:27 CST，约 56 分钟）失败，前置断言仍全绿：
+```
+ath11k/nss.c:2715:21: error: 'struct ath11k_nss_soc' has no member named 'mesh_nss_offload_enabled'
+ath11k/nss.c:2793:21: error: 'struct ath11k_nss_soc' has no member named 'mesh_nss_offload_enabled'
+make[1]: *** [package/Makefile:188: package/kernel/mac80211/compile] Error 1
+```
+
+**根因**：与上一轮同类 —— 干净基线切分支时只重建了驱动补丁，没带来 mesh 分支 `991`
+已经加过的驱动内前提。mesh 分支的 `991` 在 `struct ath11k_nss_soc` 里定义了
+`mesh_nss_offload_enabled`，在 `ath11k_nss_event_cb()` 里接收
+`NSS_WIFILI_SEND_MESH_CAPABILITY_INFO` 回复、在 setup 里调
+`ath11k_nss_query_mesh_capability()`，并把 RX 的 `ieee80211_data_to_8023_exthdr()`
+iftype 按 ToDS/FromDS 分开。vendor-port 的 `991` 没有这些：`998` 三处直接读这个成员，
+编译必然失败；即使只补一个空成员，flag 永远为 false，`SUPPORTS_MESH_NSS_OFFLOAD`
+也不会置位。
+
+**修复**：`991` 用 mesh 分支版本逐字节替换（六处 mesh 前提一次带回）；CI vendor-port
+步骤新增四条断言（成员定义、query helper、回复记录、setup 调用），本地回放也已同步。
+复核：补丁全集重放成功，回放树里 flag 的定义/赋值/三处引用齐全；`999S` 仍可在
+`991→996→997→999→999R` 重建的 `nss_export.c` 上干净应用；YAML 可解析；
+对 998/999* 引用的 43 个 `ath11k_nss_*` 符号做静态核对，除 `999S` 自己新增的
+helper 外全部有定义。
