@@ -179,3 +179,50 @@ vendor 0002 一致；**以代码和本节表格为准，不要读那段旧注释
 刷机前置条件已确认：两台 `/etc/modules.d/34-ath11k-nss` 已恢复 `nss_offload_mask=3
 nss_refill_hold=3 frame_mode=2`，当前运行时仍是 `mask=2`（保证刷机前可通信），
 `sysupgrade` 保留配置重启后自然进入 offload 状态。
+
+## 致命冲突核验：发送侧 802.11→802.3 转换 vs. native-wifi vdev（`999R`）
+
+### 结论：核心判断成立，而且它足以单独解释"帧出网卡、对端零接收"
+
+逐条核验：
+
+| 论断 | 核验 |
+| --- | --- |
+| `991` 在 `ath11k_dp_tx()` 传 `!!(skb_cb->flags & ATH11K_SKB_HW_80211_ENCAP)` 作 `eth_encap` | ✅ `991` 的 `dp_tx.c` hunk，逐字一致 |
+| `ath11k_nss_dp_tx()` 在 `!eth_encap` 时调 `ath11k_nss_80211_to_8023()` 造 802.3 帧 | ✅ 成立（**文件是 `nss_export.c`，不是 `nss.c`**；`991` 新建它，`999` 给它加 mesh 分支） |
+| mesh vif 不带 `IEEE80211_TX_CTL_HW_80211_ENCAP` / `OFFLOAD_ENCAP_ENABLED` ⇒ `eth_encap=false` ⇒ 转换必然执行 | ✅ 补丁集里没有任何一处设置该标志；`999` 的实测注释（`fc=0x4288`、Mesh Control、`addr3/addr4`）证明 mesh 帧到这里时确实是 802.11 格式 |
+| `999Q` 把 vdev 设 native wifi（type 1），却收到 802.3 帧 ⇒ 固件按 802.11 解析 | ✅ `ATH11K_NSS_MESH_ENCAP_TYPE/DECAP_TYPE = 1`（vendor `ATH11K_HW_TXRX_NATIVE_WIFI`），而送过去的是 14 字节以太头 |
+| vendor 不转换：`ath11k_nss_tx()` 读 `ath11k_dp_tx_get_encap_type()`，mesh 得 NWIFI，与 `arvif->nss.encap` 一致，直接进固件 | ✅ 大方向成立（`199-003` 把该函数导出为非 static，`199-002` 基座的 `ath11k_nss_tx()` 里 mismatch 才 `goto drop`）；细节见下 |
+
+### 三处需要修正的细节
+
+1. **`ieee80211_get_DA/SA` 丢掉 addr3/addr4 是 `991` 原版的行为，`999` 已经修过。** 当前分支
+   `ath11k_nss_80211_to_8023(skb, mesh)` 的 mesh 分支按 AE 取 `eaddr1/eaddr2`、`addr3/eaddr1`、
+   `addr3/addr4` 或 `addr1/addr2`，并把 `meshlen`（6/12/18）一起 `skb_pull`。所以不是取址 bug，
+   **是转换本身不该对 mesh 帧发生**——转换的输出（以太头）与 native-wifi vdev 不相容。
+2. **vendor 也不是严格"原样"进固件。** `199-002` 基座的 `ath11k_nss_tx()` 对非 ETHERNET 的
+   `encap_type` 会调 `ath11k_nss_tx_encap_nwifi(skb)`：QoS data 帧去掉 2 字节 QoS ctl 并清
+   `IEEE80211_STYPE_QOS_DATA`。但 `0002` 加了 `!debug_mode` 前缀豁免 mismatch，且
+   `if (encap_type == HAL_TCL_ENCAP_TYPE_ETHERNET) goto send;` 会跳过该封装；在
+   `frame_mode=2` 下这条 `goto send` 更可能是生产路径。故 `999R` **先只跳过转换**（对齐
+   `goto send`），不擅自补 QoS ctl 处理；若实机仍不通，这是下一个可验证点。
+3. **`ath11k_nss_is_mesh()` 在这里不可用**：它是 `nss.c` 的 `static` 函数，而
+   `ath11k_nss_dp_tx()` 在 `nss_export.c`（两个编译单元），直接调用会编译失败。
+   `999` 的 mesh 分支在同一文件里用 `arvif->vif->type == NL80211_IFTYPE_MESH_POINT`，
+   `999R` 沿用这个判断。
+
+### 落地：`999R`
+
+`if (!eth_encap)` → `if (!eth_encap && !mesh)`，`mesh` 由 vif type 得出。转换保留给
+它原本服务的对象：encap offload 打开时 mac80211 仍以 802.11 数据帧送来的控制端口帧（EAPOL）。
+其余 vendor 对齐（四类回调、native wifi 命令、`dev_queue_xmit` 闭环、生产 TX）不变。
+
+验证：14 个补丁按 `LC_ALL=C ls` 顺序重放后 `nss.c` 与修改前字节一致；`999R` 能应用到
+按 `991`→`996`→`997`→`999` 重建的 `nss_export.c`，结果与手工编辑树字节一致；
+CI 断言（含"不得调用 `ath11k_nss_is_mesh`"）本地整体回放通过。
+
+### 构建处置
+
+`48926850305`（`dfbd4c0`，无 999R）当时已在 Build 阶段，固件必然带这个冲突 ⇒ 已 cancel，
+自动刷机流水线已停，避免把坏固件刷进两台。新构建 **`48930162442`**（`6f66234`）已 dispatch，
+后台流水线指向它，完成后自动取 rc3000v2 镜像、刷 `.2` → `.1`、跑验收测量。
