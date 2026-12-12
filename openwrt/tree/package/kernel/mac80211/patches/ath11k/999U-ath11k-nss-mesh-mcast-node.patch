@@ -1,0 +1,199 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: send host-originated mesh multicast through the mesh node
+
+Every frame this driver hands to NSS for a mesh vif goes to the link vdev,
+which 999Q leaves in native wifi: the host builds the complete 802.11 header
+and the firmware transmits it to addr1.  Unicast works that way because the
+path table resolves the next hop and addr1 is that peer.
+
+Multicast does not.  Measured on the 999T build, with the mesh on phy1-mesh0
+and the peer at 12:9f:4f:d4:4e:21:
+
+  - six ARP requests handed over raised nss_mesh_tx_mc from 1622 to 1628,
+    and nss_mesh_tx_mc_fail stayed at 0, so the vdev was accepting them;
+  - the peer's nss_rxstats.up, its wifi_mesh_rx_packets and its
+    nss_rx_deliverd did not move by one during that window, and neither did
+    anything else on that side;
+  - the firmware mesh node counted none of it: mc_count is 0, and mc_drop,
+    link_enqueue, ra_lup_fail and block_mesh_fwd_packets are all 0, which is
+    what says the frames never reached it rather than that it refused them.
+
+So the frames leave here and are dropped by the vdev, which has one address
+in addr1 and no peer set of its own.  The entity in the firmware that does
+hold a peer set, and that encapsulates and decapsulates everything else for
+this vif, is the mesh node behind the manager's handle - the same interface
+ath11k_nss_meshmgr_if_create_sync() creates and assoc_link_vap() binds this
+link vdev to.
+
+Send host-originated multicast there instead, as 802.3.  That needs a
+conversion of its own: ath11k_nss_80211_to_8023() stops at
+ieee80211_hdrlen() and a mesh data frame carries a Mesh Control field of 6,
+12, 18 or 24 bytes between its header and the LLC, so converting with it
+would leave the mesh flags and TTL read as an ethertype.
+
+The new path is behind nss_mesh_mcast, read per frame and writable, so the
+same boot can measure both: write 1, retest, write 0, compare.  Nothing
+changes with it at its default of 0, which keeps unicast and the link vdev
+path exactly as they are.
+
+Verified: the patch applies to the nss_export.c rebuilt from 991 + 996 + 997 +
+999 + 999R + 999S + 999T and the result is byte-identical to the hand-edited
+tree.
+
+--- a/drivers/net/wireless/ath/ath11k/nss_export.c
++++ b/drivers/net/wireless/ath/ath11k/nss_export.c
+@@ -158,8 +158,37 @@
+ ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_mc);
+ ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_uc_fail);
+ ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_mc_fail);
++ATH11K_NSS_MESH_TX_COUNTER(nss_mesh_tx_mc_node);
+ 
+ /*
++ * Where a host-originated mesh multicast frame goes.
++ *
++ * The link vdev is native wifi: the host hands over a complete 802.11 frame
++ * and the firmware transmits it to the address in addr1.  For unicast that is
++ * all that is needed, because the path table resolves the next hop and addr1
++ * is that peer.  For multicast addr1 is a group address, there is no peer to
++ * send it to, and nothing in the firmware floods it: measured on the 999T
++ * build, six ARP requests handed to the vdev bumped nss_mesh_tx_mc by six,
++ * mc_fail stayed 0, and on the other side of the link not one counter of any
++ * kind moved - neither the peer's receive stats nor the mesh node's, whose
++ * mc_count stayed at zero for the whole run.
++ *
++ * The firmware entity that does flood is the mesh node, the same one that
++ * encapsulates and decapsulates everything else for this vif.  It takes 802.3
++ * and builds the mesh header itself, which is why switching to it needs the
++ * conversion below rather than the native wifi one.
++ *
++ * 0 keeps the current behaviour; 1 sends multicast through the mesh node.
++ * Read per frame, so it can be flipped from sysfs and retested without a
++ * reboot.
++ */
++static unsigned int ath11k_nss_mesh_mcast;
++module_param_named(nss_mesh_mcast, ath11k_nss_mesh_mcast, uint, 0644);
++MODULE_PARM_DESC(nss_mesh_mcast,
++		 "0: mesh multicast as native wifi on the link vdev;"
++		 " 1: as 802.3 through the firmware mesh node");
++
++/*
+  * ath11k_nss_soc_slot()
+  *	The stable index for a SoC, by what it is rather than when it probed.
+  *
+@@ -1151,6 +1180,77 @@
+ 
+ 	hdr = (void *)skb->data;
+ 	hdr->frame_control &= ~__cpu_to_le16(IEEE80211_STYPE_QOS_DATA);
++}
++
++/*
++ * nss_wifi_meshmgr_tx_buf() from qca-nss-clients' wifi_meshmgr.  Declared
++ * here instead of including nss_wifi_meshmgr.h, which pulls in nss_cmn.h for
++ * its status enum and is meant to be seen by nss.c alone - see the note on
++ * struct ath11k_nss_vif in nss.h.  The handle is an s32 there and the status
++ * an int, which is what the export returns.
++ */
++extern int nss_wifi_meshmgr_tx_buf(s32 mesh_handle, struct sk_buff *skb);
++
++/*
++ * Turn a mesh data frame into 802.3 for the firmware mesh node.
++ *
++ * ath11k_nss_80211_to_8023() cannot be used for this: it stops at
++ * ieee80211_hdrlen(), and a mesh data frame carries a Mesh Control field of
++ * 6, 12, 18 or 24 bytes between that header and the LLC.  Converting without
++ * skipping it leaves the firmware reading the mesh flags and TTL as the
++ * ethertype and every byte after it four to eighteen bytes early.
++ */
++static int ath11k_nss_mesh_to_8023(struct sk_buff *skb)
++{
++	static const u8 rfc1042[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	struct ieee80211s_hdr *msh;
++	unsigned int hlen, mlen;
++	u8 da[ETH_ALEN], sa[ETH_ALEN];
++	u8 *eth;
++
++	hlen = ieee80211_hdrlen(hdr->frame_control);
++	if (skb->len < hlen + sizeof(*msh))
++		return -EINVAL;
++
++	msh = (void *)(skb->data + hlen);
++	switch (msh->flags & MESH_FLAGS_AE) {
++	case MESH_FLAGS_AE_A4 | MESH_FLAGS_AE_A5_A6:
++		mlen = 24;
++		break;
++	case MESH_FLAGS_AE_A5_A6:
++		mlen = 18;
++		break;
++	case MESH_FLAGS_AE_A4:
++		mlen = 12;
++		break;
++	default:
++		mlen = 6;
++		break;
++	}
++
++	if (skb->len < hlen + mlen + sizeof(rfc1042) + ETH_HLEN)
++		return -EINVAL;
++
++	/* After the Mesh Control comes RFC1042 SNAP, then the ethertype the
++	 * mesh node wants where an 802.3 type field goes.
++	 */
++	if (memcmp(skb->data + hlen + mlen, rfc1042, sizeof(rfc1042)))
++		return -EOPNOTSUPP;
++
++	ether_addr_copy(da, ieee80211_get_DA(hdr));
++	ether_addr_copy(sa, ieee80211_get_SA(hdr));
++
++	skb_pull(skb, hlen + mlen + sizeof(rfc1042));
++
++	if (skb_headroom(skb) < 2 * ETH_ALEN)
++		return -ENOMEM;
++
++	eth = skb_push(skb, 2 * ETH_ALEN);
++	ether_addr_copy(eth, da);
++	ether_addr_copy(eth + ETH_ALEN, sa);
++
++	return 0;
+ }
+ 
+ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+@@ -1292,6 +1392,38 @@
+ 		else
+ 			atomic_inc(&ath11k_nss_mesh_tx_uc);
+ 
++		/*
++		 * A group address cannot be resolved to a peer, and the link
++		 * vdev has no peers to replicate to by itself - it is one
++		 * pipe with one address in addr1.  The mesh node is the
++		 * firmware entity that owns the peer set for this vif, so a
++		 * broadcast goes there instead, as 802.3.
++		 */
++		if (mc && ath11k_nss_mesh_mcast &&
++		    arvif->nss.mesh_handle >= 0) {
++			ret = ath11k_nss_mesh_to_8023(skb);
++			if (ret) {
++				atomic_inc(&ath11k_nss_mesh_tx_mc_fail);
++				dev_kfree_skb_any(skb);
++				return 0;
++			}
++
++			/*
++			 * On failure the skb is still ours: nss-drv refuses
++			 * the buffer without taking it, the same contract
++			 * ath11k_nss_tx() relies on.
++			 */
++			if (nss_wifi_meshmgr_tx_buf(arvif->nss.mesh_handle,
++						    skb)) {
++				atomic_inc(&ath11k_nss_mesh_tx_mc_fail);
++				dev_kfree_skb_any(skb);
++				return 0;
++			}
++
++			atomic_inc(&ath11k_nss_mesh_tx_mc_node);
++			return 0;
++		}
++
+ 		ath11k_nss_tx_encap_nwifi(skb);
+ 		ret = ath11k_nss_tx(arvif, skb);
+ 		if (ret) {
