@@ -200,12 +200,14 @@ nss_refill_hold=3 frame_mode=2`，当前运行时仍是 `mask=2`（保证刷机�
    `ath11k_nss_80211_to_8023(skb, mesh)` 的 mesh 分支按 AE 取 `eaddr1/eaddr2`、`addr3/eaddr1`、
    `addr3/addr4` 或 `addr1/addr2`，并把 `meshlen`（6/12/18）一起 `skb_pull`。所以不是取址 bug，
    **是转换本身不该对 mesh 帧发生**——转换的输出（以太头）与 native-wifi vdev 不相容。
-2. **vendor 也不是严格"原样"进固件。** `199-002` 基座的 `ath11k_nss_tx()` 对非 ETHERNET 的
-   `encap_type` 会调 `ath11k_nss_tx_encap_nwifi(skb)`：QoS data 帧去掉 2 字节 QoS ctl 并清
-   `IEEE80211_STYPE_QOS_DATA`。但 `0002` 加了 `!debug_mode` 前缀豁免 mismatch，且
-   `if (encap_type == HAL_TCL_ENCAP_TYPE_ETHERNET) goto send;` 会跳过该封装；在
-   `frame_mode=2` 下这条 `goto send` 更可能是生产路径。故 `999R` **先只跳过转换**（对齐
-   `goto send`），不擅自补 QoS ctl 处理；若实机仍不通，这是下一个可验证点。
+2. **vendor 也不是严格"原样"进固件。** `199-002` 基座的 `ath11k_nss_tx()` 对非 ETHERNET、
+   非 RAW 的 `encap_type` 会调 `ath11k_nss_tx_encap_nwifi(skb)`：QoS data 帧去掉 2 字节
+   QoS ctl 并清 `IEEE80211_STYPE_QOS_DATA`。**2026-12-12 刷机前复核推翻了"生产路径是
+   `goto send`"的推测**：`ath11k_dp_tx_get_encap_type()`（Linux 主线 `dp_tx.c`）在
+   `ATH11K_FLAG_RAW_MODE` 未置、且 `IEEE80211_TX_CTL_HW_80211_ENCAP` 缺失时**必返回
+   `HAL_TCL_ENCAP_TYPE_NATIVE_WIFI`**，mesh vif 正是这种帧；`goto send` 只对
+   ETHERNET 生效，与 `frame_mode` 无关。所以 vendor 在生产路径上确实去 QoS ctl。
+   ⇒ 补 `999S`，见下。
 3. **`ath11k_nss_is_mesh()` 在这里不可用**：它是 `nss.c` 的 `static` 函数，而
    `ath11k_nss_dp_tx()` 在 `nss_export.c`（两个编译单元），直接调用会编译失败。
    `999` 的 mesh 分支在同一文件里用 `arvif->vif->type == NL80211_IFTYPE_MESH_POINT`，
@@ -221,8 +223,29 @@ nss_refill_hold=3 frame_mode=2`，当前运行时仍是 `mask=2`（保证刷机�
 按 `991`→`996`→`997`→`999` 重建的 `nss_export.c`，结果与手工编辑树字节一致；
 CI 断言（含"不得调用 `ath11k_nss_is_mesh`"）本地整体回放通过。
 
+### 补齐 native-wifi 的最后一步：`999S`
+
+`999R` 只让帧保持 802.11，但 `991` 的 `nss_export.c` 从来没有 `199-002` 的
+`ath11k_nss_tx_encap_nwifi()`（它是按"进来的帧已是 802.3"写的）。于是 mesh 帧会带着
+mac80211 的 QoS ctl 交给一个 NSS 自己插 QoS ctl 的 vdev，Mesh Control 头整体错 2 字节，
+与旧分支上"路径表里出现 `08:00:45:xx` 之类垃圾"是同一类偏移错误。
+
+`999S` 把 vendor 的 helper **逐字搬过来**，并只在 `mesh`（vif type 判定，同 999R）时，
+在 `ath11k_nss_tx()` 之前调用：
+
+```c
+if (mesh)
+        ath11k_nss_tx_encap_nwifi(skb);
+```
+
+Ethernet vdev 路径一字未动。验证：15 个补丁按 `LC_ALL=C ls` 顺序重放 `nss.c` 字节一致；
+`999S` 应用到按 `991`→`996`→`997`→`999`→`999R` 重建的 `nss_export.c` 通过，
+`@@` 头经 `/tmp/recount.py` 从体反算校验，CI 断言本地回放通过。
+
 ### 构建处置
 
-`48926850305`（`dfbd4c0`，无 999R）当时已在 Build 阶段，固件必然带这个冲突 ⇒ 已 cancel，
-自动刷机流水线已停，避免把坏固件刷进两台。新构建 **`48930162442`**（`6f66234`）已 dispatch，
+`48926850305`（`dfbd4c0`，无 999R）当时已在 Build 阶段，固件必然带这个冲突 ⇒ 已 cancel。
+`48930162442`（`6f66234`，有 999R 无 999S）dispatch 后 2 分钟内查证了上面的
+`ath11k_dp_tx_get_encap_type()` 语义，判断这一版仍会带错 2 字节的帧 ⇒ 在编译刚起步时
+cancel，避免浪费一次刷机。**新构建见本文件末尾的"当前验收构建"**（含 999S）。
 后台流水线指向它，完成后自动取 rc3000v2 镜像、刷 `.2` → `.1`、跑验收测量。

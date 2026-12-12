@@ -1,0 +1,87 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: strip the QoS control field on the native-wifi mesh link
+
+999R stops ath11k_nss_80211_to_8023() from turning a mesh frame into an
+802.3 frame, because 999Q configures the mesh link vdev as native wifi
+(encap/decap type 1).  That leaves mac80211's 802.11 QoS data header, with
+its Mesh Control header, exactly as vendor 0002's subject requires:
+"Tx/Rx data path on mesh link vap uses native wifi format".
+
+But native wifi in the NSS driver interface is not simply "an 802.11
+frame".  Vendor 199-002's ath11k_nss_tx() calls
+ath11k_nss_tx_encap_nwifi() for every encap type that is neither ETHERNET
+nor RAW, immediately before nss_wifi_vdev_tx_buf(): the QoS control field
+is removed and IEEE80211_STYPE_QOS_DATA cleared, because NSS builds that
+field itself.  ath11k_dp_tx_get_encap_type() returns
+HAL_TCL_ENCAP_TYPE_NATIVE_WIFI whenever IEEE80211_TX_CTL_HW_80211_ENCAP
+is absent, which is always true for a mesh vif, so this transformation
+is the last one vendor applies to every mesh frame on the way to firmware.
+
+991 has no equivalent: its nss_export.c assumes ath11k_nss_dp_tx() has
+already produced 802.3.  Without it, the firmware inserts its own QoS
+control in front of ours and reads the Mesh Control header two bytes
+late - the same class of offset error as the garbage path-table entries
+measured on the old Ethernet-encap build.  Port the helper verbatim and
+run it only for the mesh vifs 999R exempted from the conversion; Ethernet
+vdevs keep their existing path (converted frames, or frames that already
+arrived as 802.3 from encap offload).
+
+Verified: the whole patch set replays to a byte-identical nss.c, 999S
+applies to the nss_export.c rebuilt from 991/996/997/999/999R, and the
+result equals the hand-edited tree.
+
+diff --git a/drivers/net/wireless/ath/ath11k/nss_export.c b/drivers/net/wireless/ath/ath11k/nss_export.c
+--- a/drivers/net/wireless/ath/ath11k/nss_export.c
++++ b/drivers/net/wireless/ath/ath11k/nss_export.c
+@@ -1104,6 +1104,32 @@
+ 	return 0;
+ }
+ 
++/*
++ * Native wifi is not "an 802.11 frame": it is an 802.11 frame whose QoS
++ * control field the NSS firmware inserts itself.  Vendor 199-002's
++ * ath11k_nss_tx() calls this for every non-ETHERNET encap type before
++ * nss_wifi_vdev_tx_buf().  ath11k_dp_tx_get_encap_type() returns
++ * HAL_TCL_ENCAP_TYPE_NATIVE_WIFI whenever IEEE80211_TX_CTL_HW_80211_ENCAP
++ * is absent, which is always the case for a mesh vif, so this is the last
++ * transformation vendor applies to a mesh frame before the firmware.
++ */
++static void ath11k_nss_tx_encap_nwifi(struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	u8 *qos_ctl;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control))
++		return;
++
++	qos_ctl = ieee80211_get_qos_ctl(hdr);
++	memmove(skb->data + IEEE80211_QOS_CTL_LEN,
++		skb->data, (void *)qos_ctl - (void *)skb->data);
++	skb_pull(skb, IEEE80211_QOS_CTL_LEN);
++
++	hdr = (void *)skb->data;
++	hdr->frame_control &= ~__cpu_to_le16(IEEE80211_STYPE_QOS_DATA);
++}
++
+ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+ 		     bool eth_encap)
+ {
+@@ -1225,6 +1251,18 @@
+ 		}
+ 	}
+ 
++	/*
++	 * The mesh link vdev is native wifi (999Q), and 999R left mac80211's
++	 * 802.11 header in place for it.  Strip the QoS control field and
++	 * clear the QoS subtype exactly as vendor 199-002 does on this path;
++	 * without it the firmware inserts its own QoS control in front of
++	 * ours and reads the Mesh Control header two bytes late.  Ethernet
++	 * vdevs never reach this: they got the 802.3 conversion above (or an
++	 * encap-offload frame that was already 802.3).
++	 */
++	if (mesh)
++		ath11k_nss_tx_encap_nwifi(skb);
++
+ 	return ath11k_nss_tx(arvif, skb);
+ }
+ EXPORT_SYMBOL(ath11k_nss_dp_tx);

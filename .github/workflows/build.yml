@@ -248,7 +248,7 @@ jobs:
             test -f "$SP/$f" || { echo "::error::mac80211 hook $f is missing"; exit 1; }
           done
           for f in 998-*.patch 999-ath11k-nss-mesh-wire-up.patch \
-                   9991-*.patch 999P-*.patch 999Q-*.patch 999R-*.patch; do
+                   9991-*.patch 999P-*.patch 999Q-*.patch 999R-*.patch 999S-*.patch; do
             ls $AP/$f >/dev/null 2>&1 || { echo "::error::mesh patch $f is missing"; exit 1; }
           done
 
@@ -300,6 +300,14 @@ jobs:
             echo "::error::999R calls a static helper from another translation unit"
             exit 1
           fi
+          # 199-002's native-wifi TX transform: NSS inserts the QoS control
+          # itself, so the driver removes the two bytes mac80211 put there.
+          grep -qE '^\+[[:space:]]*if \(mesh\)$' $AP/999S-*.patch ||
+            { echo "::error::999S does not gate the nwifi transform to mesh vifs"; exit 1; }
+          grep -qE '^\+[[:space:]]*ath11k_nss_tx_encap_nwifi\(skb\);$' $AP/999S-*.patch ||
+            { echo "::error::999S never calls the native-wifi transform"; exit 1; }
+          grep -qF 'IEEE80211_QOS_CTL_LEN' $AP/999S-*.patch ||
+            { echo "::error::999S does not strip the QoS control field"; exit 1; }
           echo "  ok   the mesh port follows vendor 0002"
 
       - name: Verify the expected packages are selected
