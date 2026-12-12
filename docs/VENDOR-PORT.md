@@ -376,3 +376,26 @@ iftype 按 ToDS/FromDS 分开。vendor-port 的 `991` 没有这些：`998` 三�
 `991→996→997→999→999R` 重建的 `nss_export.c` 上干净应用；YAML 可解析；
 对 998/999* 引用的 43 个 `ath11k_nss_*` 符号做静态核对，除 `999S` 自己新增的
 helper 外全部有定义。
+
+## 首次“刷机验收”无效：镜像选错 + sysupgrade 未重启（15:31–15:45）
+
+构建 `48941940462` 本身 **completed success**（step 1–28 全绿），但第一次自动流水线报出的
+验收数据**全部来自旧固件**，不能作为结论：
+
+- `/tmp/fetch_fw.sh` 传入的正则 `rc3000.*sysupgrade` 同时命中 v1-HW-B、v2-HW-A、v3-HW-C
+  三个镜像，`/tmp/zremote.py` 逐个写同一个 `$IMG`，最后留下的是 **rc3000v3-HW-C**。
+- `flashj.sh` 只等"5 秒内设备能 ping 通"就算刷机成功；实际两台 `/tmp/su.log` 都是
+  `Device h3c,magic-rc3000-v2 not supported by this image / Image check failed`。
+  设备 `uptime` 刷前刷后都约 4:40，**根本没重启**，运行时 `nss_offload_mask=2` 也是刷机前
+  手工设的旧值（新镜像 `/etc/modules.d/34-ath11k-nss` 里是 mask=3）。
+- 验收脚本查的是 `phy0-mesh0`，而本板 mesh 实际在 **5 GHz 的 `phy1-mesh0`**（两台都是），
+  所以 `iw mpath dump` 报 `No such device`；10 ping 0/10 也不能归咎于新固件。
+
+**已修流水线**（只改 `/tmp` 脚本，不涉及固件源码）：
+- 镜像正则改 `rc3000v2-HW-A.*sysupgrade`，只下载硬件匹配的 v2 镜像。
+- `flashj.sh` 刷前记录 `/proc/uptime`，刷后检查 `/tmp/su.log` 的失败字样，并**必须等到
+  uptime 归零且 board_name 为 `h3c,magic-rc3000-v2`** 才判成功，否则报错退出。
+- 验收脚本全部改用 `phy1-mesh0`（含 debugfs 路径 `phy1/netdev:phy1-mesh0/nss_mesh`），
+  并在测量前等 plink `ESTAB`；这样重启后 mask=3 的卸载数据路径才是真实验收对象。
+
+修正后流水线已重跑（同一 run 的成功构建，不需要重新编译）。
