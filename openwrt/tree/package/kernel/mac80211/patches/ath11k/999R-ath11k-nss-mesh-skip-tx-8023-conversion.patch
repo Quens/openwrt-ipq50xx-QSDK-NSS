@@ -1,0 +1,83 @@
+From: mesh vendor port <nss@local>
+Subject: [PATCH] ath11k: keep the 802.11 mesh header on a native-wifi vdev
+
+999Q tells the mesh link vdev to use native wifi (encap/decap type 1), as
+vendor 0002's own subject requires: "Tx/Rx data path on mesh link vap uses
+native wifi format".  But the frame handed to that vdev was still the 802.3
+frame ath11k_nss_80211_to_8023() builds.
+
+The entry point makes this unconditional for a mesh vif.  ath11k_dp_tx()
+passes !!(skb_cb->flags & ATH11K_SKB_HW_80211_ENCAP) as eth_encap, and a
+mesh vif carries neither IEEE80211_TX_CTL_HW_80211_ENCAP nor
+OFFLOAD_ENCAP_ENABLED, so eth_encap is false and the conversion runs on
+every mesh frame: 802.11 header, Mesh Control header and addr3/addr4 are
+stripped, and a 14-byte Ethernet header is pushed in their place.  999's
+mesh branch fixed the address mapping and the meshlen skip - correctly for
+an Ethernet output - but the output itself is what cannot be handed to a
+native-wifi vdev.  The firmware then parses an Ethernet header as 802.11
+and the frame never reaches the peer, which is exactly the measured
+"tx_packets climbs, peer's receive counters do not move".
+
+This is the mirror image of the fault 999L diagnosed on the old branch:
+there an Ethernet vdev got 802.11 frames, here a native-wifi vdev gets
+802.3 frames.
+
+Vendor 0002 does no such conversion: ath11k_nss_tx() reads
+ath11k_dp_tx_get_encap_type(), gets NWIFI for the mesh link, and the frame
+goes to nss_wifi_vdev_tx_buf() with its 802.11 header intact.  Skip the
+conversion for mesh vifs.  It stays for the frames it was written for -
+control-port frames (EAPOL) on Ethernet vdevs, which mac80211 sends as
+802.11 data even with encap offload on.
+
+ath11k_nss_is_mesh() is static to nss.c and this is nss_export.c, so the
+test uses the vif type directly, the same way 999's mesh branch in this
+file does.
+
+diff --git a/drivers/net/wireless/ath/ath11k/nss_export.c b/drivers/net/wireless/ath/ath11k/nss_export.c
+--- a/drivers/net/wireless/ath/ath11k/nss_export.c
++++ b/drivers/net/wireless/ath/ath11k/nss_export.c
+@@ -1109,16 +1109,43 @@
+ {
+ 	struct ath11k_base *ab;
+ 	int idx, ret;
++	bool mesh;
+ 
+ 	if (!arvif || !arvif->ar || !arvif->vif)
+ 		return -ENODEV;
++
++	mesh = arvif->vif->type == NL80211_IFTYPE_MESH_POINT;
+ 
+ 	ab = arvif->ar->ab;
+ 	idx = ath11k_nss_soc_slot(ab);
+ 	if (idx < 0)
+ 		return -ENODEV;
+ 
+-	if (!eth_encap) {
++	/*
++	 * The mesh link vdev is native wifi (999Q sets its encap/decap type to
++	 * 1), and a native-wifi vdev expects the 802.11 header mac80211 built,
++	 * Mesh Control included: the firmware writes the mesh header itself
++	 * from its own path table.  A mesh vif has no OFFLOAD_ENCAP_ENABLED, so
++	 * eth_encap is always false here and the 802.11 -> 802.3 conversion
++	 * below would run on every frame - stripping the 802.11 header, the
++	 * Mesh Control header and addr3/addr4, then pushing an Ethernet header
++	 * in their place.  Handing that to a native-wifi vdev is the mirror of
++	 * the mistake 999L diagnosed: then an Ethernet vdev got 802.11, now
++	 * a native-wifi vdev gets 802.3.  The firmware parses an Ethernet header
++	 * as an 802.11 one and the frame never reaches the peer.
++	 *
++	 * Vendor 0002 never converts: ath11k_nss_tx() reads
++	 * ath11k_dp_tx_get_encap_type(), gets NWIFI for the mesh link, and
++	 * goes straight to nss_wifi_vdev_tx_buf() with the 802.11 frame.  The
++	 * conversion stays for the frames it was written for - control-port
++	 * frames (EAPOL) on Ethernet vdevs, which mac80211 sends as 802.11
++	 * data even with encap offload on.
++	 *
++	 * ath11k_nss_is_mesh() cannot be used here: it is static to nss.c and
++	 * this is nss_export.c.  999's own mesh test in this file uses the
++	 * vif type directly, and so does this one.
++	 */
++	if (!eth_encap && !mesh) {
+ 		struct ieee80211_hdr *hdr = (void *)skb->data;
+ 		u16 fc = le16_to_cpu(hdr->frame_control);
+ 		unsigned int hdrlen = ieee80211_hdrlen(hdr->frame_control);

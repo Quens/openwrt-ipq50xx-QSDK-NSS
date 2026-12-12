@@ -248,7 +248,7 @@ jobs:
             test -f "$SP/$f" || { echo "::error::mac80211 hook $f is missing"; exit 1; }
           done
           for f in 998-*.patch 999-ath11k-nss-mesh-wire-up.patch \
-                   9991-*.patch 999P-*.patch 999Q-*.patch; do
+                   9991-*.patch 999P-*.patch 999Q-*.patch 999R-*.patch; do
             ls $AP/$f >/dev/null 2>&1 || { echo "::error::mesh patch $f is missing"; exit 1; }
           done
 
@@ -286,6 +286,20 @@ jobs:
             { echo "::error::999Q did not remove the manager's transmit branch"; exit 1; }
           grep -qF 'cm.len < sizeof(*dump)' $AP/999Q-*.patch ||
             { echo "::error::999Q walks the firmware's num_entries without bounding it"; exit 1; }
+
+          # Native wifi is a promise about the frame, not just about the vdev.
+          # 991's ath11k_nss_dp_tx() converts 802.11 -> 802.3 whenever
+          # eth_encap is false, and a mesh vif never carries HW_80211_ENCAP,
+          # so without 999R the conversion would run on every mesh frame and
+          # hand an Ethernet header to the native-wifi vdev 999Q configures.
+          grep -qE '^\+[[:space:]]*if \(!eth_encap && !mesh\) \{' $AP/999R-*.patch ||
+            { echo "::error::999R does not stop the mesh 802.11 -> 802.3 conversion"; exit 1; }
+          grep -qF 'NL80211_IFTYPE_MESH_POINT' $AP/999R-*.patch ||
+            { echo "::error::999R does not identify the mesh vif"; exit 1; }
+          if grep -qE '^\+[[:space:]]*[a-zA-Z_].*ath11k_nss_is_mesh\(' $AP/999R-*.patch; then
+            echo "::error::999R calls a static helper from another translation unit"
+            exit 1
+          fi
           echo "  ok   the mesh port follows vendor 0002"
 
       - name: Verify the expected packages are selected
