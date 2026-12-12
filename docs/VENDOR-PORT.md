@@ -76,7 +76,7 @@ pkt_type was read from stale cache lines"*。少这一行，异常帧的分类�
 | `subsys/401` | `nss/mesh/0001` + `0001a` + `0003` | offload 钩子、change_notify、proxy exp update、fast-xmit RCU |
 | `subsys/402` | `nss-extra/mesh/999-992`、`nss-extra/subsys/999-931` | 重启时 flush 主机路径表 |
 | `subsys/403` / `404` | `0001` | mesh 默认值、resync |
-| `ath11k/998` | `0002` 主体骨架 | 7 类事件 + 6 类反向下发 + `if_create_sync` + `assoc_link_vap_sync` + `if_up/down` + config msg |
+| `ath11k/998` | `0002` 主体骨架 | 7 类事件（9991/999Q 再补 `PATH_TABLE_DUMP` → 8）+ 6 类反向下发 + `if_create_sync` + `assoc_link_vap_sync` + `if_up/down` + config msg |
 | `ath11k/999` | `0002` 的 vdev 配置 | `vap_ext_mode = WIFI_VDEV_EXT_MODE_MESH_LINK`、opmode |
 | `ath11k/9991` | `0002` 的 dump 请求 | 接口起来后请求一次路径表 |
 | **`ath11k/999P`** | `199-003` / `0002` 的 `dp_rx.c` | `ath11k_dp_rx_from_nss()`：异常帧回 mac80211 的入口 |
@@ -104,14 +104,17 @@ vendor 的异常只在 debugfs 手工开，运行路径里默认全关；表由�
 1. **NSS 接口层仍是本仓库的 `991`**（`nss_wifili_probe.ko` bring-up 序列的转写），
    不是 vendor 的 `199-002`（89 KB，QCA 原版 driver interface）。两者的 `nss.c`
    不同源：vendor 有 `ath11k_dp_tx_get_encap_type()` / `ath11k_nss_tx_encap_nwifi()`，
-   我们没有。但 991 的 WIFILI ring 交接、AP/STA offload 已经实测可用，替换它要连带
+   991 没有 ⇒ 由 `999R`（mesh 不做 802.11→802.3 转换）+ `999S`（等价搬来
+   `ath11k_nss_tx_encap_nwifi()`）补上；`ath11k_dp_tx_get_encap_type()` 本身仍不搬，
+   用 vif type 判定代替。但 991 的 WIFILI ring 交接、AP/STA offload 已经实测可用，替换它要连带
    重做整个 NSS 栈（vendor `nss/ath11k/` 有 75 个补丁），风险远大于收益。
 2. **`CPTCFG_ATH11K_NSS_MESH_SUPPORT` 编译开关**没有搬，本分支始终编入 mesh offload；
    vendor 的 `debug_mode` 对照路径也不做。
 3. **`debug_nss.c` 整套 debugfs**没搬（925 行），观测靠 `nss_rxstats` 的
    `meshext/meshup/meshlost` 与 `nss_stats wifi_mesh`。
-4. **60 s `mpp_expiry_timer` 老化**这一轮没搬：它解决的是 10 分钟后主机 mpp 单方面
-   过期，不影响首轮几分钟内的实机判据；若数据面通了再单独补。
+4. **60 s `mpp_expiry_timer` 老化 + `PROXY_PATH_TABLE_DUMP` 事件**这一轮没搬：
+   两者是一对（timer 发 proxy dump，dump 回来刷新主机 mpp 过期时间），解决的是
+   10 分钟后主机 mpp 单方面过期，不影响首轮几分钟内的实机判据；若数据面通了再一起补。
 5. `wifili_event_receive()` 的 `EMSG` 告警、`0001` 的 `mpp_mode` 旋钮未搬。
 
 ## 六、实机验收判据
