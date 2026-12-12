@@ -130,3 +130,32 @@ vendor 的异常只在 debugfs 手工开，运行路径里默认全关；表由�
 
 纯主机基线（`mask=2`）已实测 10/10、1400 B 20/20、1472 B 5/5，所以射频、plink、
 桥、wpad 全部排除；任何失败都只可能在这套卸载实现里。
+
+## 第一次构建：停在断言步骤，与代码无关
+
+`48925908540`（`9034373`）在 step 10 `Verify the vendor mesh port` 就失败，工具链
+都还没解包。两条断言写得不对：
+
+| 断言 | 实际命中 / 未命中的原因 |
+| --- | --- |
+| `grep -q '^+.*nss_wifi_meshmgr_tx_buf'` 判"还在用管理器发送" | 命中了 999Q **新增注释里**解释为什么删掉该分支的那句，不是调用点 |
+| `grep -qF 'cm->len < sizeof(*dump)'` | 代码写的是 `mmsg->cm.len`，`cm` 是消息结构成员（`.`），不是指针（`->`） |
+
+修法（`dfbd4c0`）：负向断言要求 `+` 后面跟标识符（`^\+[[:space:]]*[a-zA-Z_]`，`+ * ...`
+的注释不匹配），正向断言改为要求补丁里存在**删掉** `mesh_status =
+nss_wifi_meshmgr_tx_buf()` 的 `-` 行，边界断言改成 `cm.len`。
+
+**教训**：整套断言现在可以在本地整体回放再推：
+
+```
+sed -n '<step-start>,<step-end>p' .github/workflows/build.yml \
+  | sed 's/^          //; s#^P=\$GITHUB_WORKSPACE/pzl8-nss#P='"$PWD"'#' > /tmp/assert_local.sh
+bash -e /tmp/assert_local.sh    # 期望 "  ok   the mesh port follows vendor 0002"
+```
+
+`48926850305`（`dfbd4c0`）已 dispatch。构建前另做了一轮静态核对：
+`nss_api_if.h` 会 include `nss_wifi_mesh.h`，所以 999Q 用的
+`nss_wifi_mesh_encap_ext_pkt_metadata` / `NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE` /
+`NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC` 和 `nss_wifi_vdev.h` 里那组
+`NSS_WIFI_VDEV_MESH_EXT_DATA_PKT_TYPE_*` 都可达；`wdev_to_ieee80211_vif`、
+`ath11k_vif_to_arvif`、`ath11k_nss_ab_of_netdev` 在此前成功编译过的树里已用过。
