@@ -254,3 +254,60 @@ cancel，避免浪费一次刷机。**新构建见本文件末尾的"当前验�
 
 `48930948080`（`0ec8fa6`，含 999S），2026-12-12 12:28 CST dispatch，
 head 与 `verify/mesh-vendor-port` 一致。
+
+## 四项剩余差异的逐条核验（12:36，构建 `48930948080` 已过断言步骤）
+
+### 2. meshmgr handle 创建时机 —— 成立，但本分支首轮验收不受影响
+- vendor `0002`：`ath11k_nss_vdev_create()` 的 `MESH_POINT` 分支依次
+  `ath11k_nss_mesh_alloc_register()`（config msg + `nss_wifi_meshmgr_if_create_sync()`）、
+  `ath11k_nss_vdev_configure()`、`ath11k_nss_mesh_obj_assoc_link_vap()`、
+  MCBC 例外、debugfs、mpp timer（2 s 首跑）；`ath11k_nss_vdev_up()` 里只有
+  `nss_wifi_meshmgr_if_up()`，`vdev_down()` 只有 `if_down()`，handle 直到
+  `ath11k_nss_vdev_destroy()`（remove_interface）才析构。
+- 本分支：`991` 的 `mac.c` 在 `enable_beacon` 成功末尾、`ath11k_mac_update_vdev_chan()`
+  的信道切换后调 `ath11k_nss_vdev_up()`；`9991/998` 的 `ath11k_nss_mesh_up()`
+  一次做 create + assoc + if_up + `ieee80211_mesh_path_offld_resync()` + dump，
+  `ath11k_nss_mesh_down()` 则 `if_down()` 后**连 handle 一起 destroy**（`998` 为规避
+  netdev 引用计数卡死而有意如此）。
+- ⇒ **handle 生存期：vendor = add_interface→remove_interface；本分支 =
+  beacon 起→beacon 停，每次 down/up 都重建固件表**。正常启动（vdev_up 早于
+  beacon→plink→HWMP）确实不出错；`wifi reload`/hw-restart 才错开：402 flush 主机表、
+  rebuild 时 404/9991 的 resync 补推，但补推发生在 `mesh_up()` 末尾，空窗期靠
+  `MPATH_NOT_FOUND_EXC → PREQ → ADD` 闭环自愈。`999M`/404 那套"ADD 发给不存在的表"
+  的判断根子就在这条时序没有对齐，不是单纯缺一个 resync。
+- 信道切换是个例外：991 只调 `vdev_up()` 不调 `vdev_down()`，`mesh_up()` 的
+  `if (arvif->nss.mesh_up) return;` 让它成为 no-op ⇒ 不会重建 handle。
+  此轮先不动架构（首轮判据是冷启动后的 ping），若数据面通了再单独对齐生存期。
+
+### 3. mesh obj data cb 的 `metadata_type` 判别 —— 成立，但当前是死分支
+vendor `ath11k_nss_mesh_obj_vdev_data_receive()` 在
+`arvif->nss.metadata_type == NSS_WIFI_MESH_PRE_HEADER_80211` 时读
+`skb->data - sizeof(nss_wifi_mesh_per_packet_metadata)` 并**一律丢包**；否则
+`ath11k_nss_deliver_rx(..., true, 0, napi)`。本分支
+`ath11k_nss_mesh_data_cb()` 无判别，直接 `ath11k_nss_rx_deliver()`。
+`998` 的 `ath11k_nss_mesh_mpath_add()` 把 `msg->metadata_type` 设成
+`NSS_WIFI_MESH_PRE_HEADER_NONE`，config msg 不带 `...METADATA_ENABLE_VALID`，
+且我们的 `struct arvif_nss` **根本没有 `metadata_type` 字段**、也没有 vendor 那个
+`debugfs metadata_type` 写入口 ⇒ 没有任何路径能把固件切到 802.11 preheader，
+补上也只会走 `else`。结论：校验确实缺，但风险等级"低"的判断正确。
+
+### 4. 9 类事件 / 60 s 老化 —— 数字要修正为 8 vs 9
+- vendor `ath11k_nss_mesh_event_cb`：9 个 case（含 `PATH_TABLE_DUMP`、
+  `PROXY_PATH_TABLE_DUMP`）。本分支 `998` 7 个，**`9991`/`999Q` 又补了
+  `PATH_TABLE_DUMP`** ⇒ 现在是 8，只缺 `PROXY_PATH_TABLE_DUMP`。
+- 缺的这个 case 与 `mpp_expiry_timer`（`ATH11K_MPP_EXPIRY_TIMER_INTERVAL_MS
+  = 60 * MSEC_PER_SEC`，2 s 首跑）是一对：timer 发
+  `nss_wifi_meshmgr_dump_mesh_proxy_path()`，dump 回来后对
+  `time_diff <= 60 s` 的条目调 `mesh_nss_offld_proxy_path_exp_update()` 刷新主机 mpp
+  过期时间。只影响 10 分钟量级的代理表老化，**不参与首轮单播数据面**。
+- 文档 §5.4 只声明了 60 s timer 未搬，**没有**单独声明
+  `PROXY_PATH_TABLE_DUMP` 未搬；§三表格里的"7 类事件"也应更新为"7 + 1"。
+  这两处文字待补，代码有意留到数据面通后再加。
+
+### 5. 991 换掉 199-002/199-003 —— 前提成立，缺口已由 999R + 999S 补上
+`991` 的补丁集里确实既无 `ath11k_dp_tx_get_encap_type()` 也无
+`ath11k_nss_tx_encap_nwifi()`，只有 `nss_export.c` 里单向的
+`ath11k_nss_80211_to_8023()`（为 AP + `frame_mode=2` 的控制端口帧写）。
+`999R` 给 mesh 加了"不转换"这一支，`999S` 逐字搬来 native-wifi 的
+QoS ctl 剥离 ⇒ 这条上游原因在当前构建里已闭环；`docs` §5.1 的"我们没有
+ath11k_nss_tx_encap_nwifi()"一句已过时，需要改成"以 999S 等价补上"。
