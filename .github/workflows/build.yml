@@ -130,7 +130,8 @@ jobs:
           # below recomputes it as =m - built, but installed only into the
           # per-device rootfs.  Leaving it at =y is what killed the last build.
           sed -i -e '/^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_/d' \
-                 -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' .config
+                 -e '/^CONFIG_PACKAGE_ipq-wifi-[^=]*=y$/d' \
+                 -e '/^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$/d' .config
           {
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
@@ -308,11 +309,23 @@ jobs:
             { echo "::error::999S never calls the native-wifi transform"; exit 1; }
           grep -qF 'IEEE80211_QOS_CTL_LEN' $AP/999S-*.patch ||
             { echo "::error::999S does not strip the QoS control field"; exit 1; }
+
+          # 998 includes <nss_wifi_meshmgr.h>, a qca-nss-clients header, from
+          # ath11k/nss.c.  The vendor-port branch was cut from the clean
+          # baseline, which only put qca-nss-drv's exports on NSS_CFLAGS, so
+          # the first build died at 05:26 with "nss_wifi_meshmgr.h: No such
+          # file or directory" after ~57 minutes.  Assert both the include
+          # path and the build-order dependency here, before the build.
+          grep -q 'usr/include/qca-nss-clients' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
+            { echo "::error::NSS_CFLAGS no longer adds the qca-nss-clients headers"; exit 1; }
+          grep -q 'kmod-qca-nss-drv-wifi-meshmgr' $P/openwrt/0001-cmcc-pz-l8-nss.patch ||
+            { echo "::error::ath11k no longer depends on the mesh manager module"; exit 1; }
           echo "  ok   the mesh port follows vendor 0002"
 
       - name: Verify the expected packages are selected
         run: |
           cd openwrt
+          P=$GITHUB_WORKSPACE/pzl8-nss
           missing=0
           for sym in \
             CONFIG_PACKAGE_kmod-qca-nss-drv \
@@ -323,6 +336,9 @@ jobs:
             CONFIG_PACKAGE_kmod-qca-ssdk \
             CONFIG_PACKAGE_nss-firmware-ipq50xx \
             CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+            CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
+            CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
+            CONFIG_PACKAGE_MAC80211_MESH \
             CONFIG_NSS_FIRMWARE_VERSION_12_5 \
             CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
@@ -404,6 +420,30 @@ jobs:
             else
               echo "  MISS $sym (=m)"; missing=1
             fi
+          done
+          # 802.11s needs a wpad built with CONFIG_MESH.  The two wpad variants
+          # install the same /usr/sbin/wpad, so the mesh one is swapped in per
+          # device through DEVICE_PACKAGES and must end up =m (=y would put
+          # both in the shared rootfs and die in the image step, an hour later).
+          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=m$' .config; then
+            echo "  ok   CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"
+          else
+            echo "  MISS CONFIG_PACKAGE_wpad-mesh-mbedtls (=m)"; missing=1
+          fi
+          if grep -q '^CONFIG_PACKAGE_wpad-mesh-mbedtls=y$' .config; then
+            echo "  BAD  wpad-mesh-mbedtls is =y - it would collide with wpad-basic-mbedtls"
+            missing=1
+          fi
+          for dev in cmcc_pz-l8 h3c_magic-nx30 h3c_magic-rc3000-v1 h3c_magic-rc3000-v2 h3c_magic-rc3000-v3; do
+            blk=$(awk -v d="define Device/${dev}" \
+                     '$0 == d { f = 1 } f && /^endef/ { exit } f' \
+                     target/linux/qualcommax/image/ipq50xx.mk)
+            case "$blk" in
+              *-wpad-basic-mbedtls*wpad-mesh-mbedtls*)
+                echo "  ok   ${dev} swaps in wpad-mesh-mbedtls" ;;
+              *)
+                echo "  MISS ${dev} wpad swap in ipq50xx.mk"; missing=1 ;;
+            esac
           done
           [ "$missing" = 0 ] || { echo "config seed did not survive defconfig"; exit 1; }
 

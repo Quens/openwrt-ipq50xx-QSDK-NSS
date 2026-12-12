@@ -314,3 +314,40 @@ vendor `ath11k_nss_mesh_obj_vdev_data_receive()` 在
 `999R` 给 mesh 加了"不转换"这一支，`999S` 逐字搬来 native-wifi 的
 QoS ctl 剥离 ⇒ 这条上游原因在当前构建里已闭环；`docs` §5.1 的"我们没有
 ath11k_nss_tx_encap_nwifi()"一句已过时，需要改成"以 999S 等价补上"。
+
+## 构建 `48930948080` 失败根因与修复（13:26–13:31）
+
+**症状**：step 14 Build 在 05:26Z（12:26 CST，约 57 分钟）失败：
+```
+.../ath11k/nss.c:34:10: fatal error: nss_wifi_meshmgr.h: No such file or directory
+   34 | #include <nss_wifi_meshmgr.h>
+make[1]: *** [package/Makefile:188: package/kernel/mac80211/compile] Error 1
+```
+前置的 vendor-port 断言（step 10）与包检查（11）都成功了 —— 断言只查 999P/Q/R/S 的**源码内容**，
+没有查 998 的**构建前提**，所以放过了一个从干净基线切分支就带进来的缺口。
+
+**根因**：`998` 的 `nss.c` 包含 `<nss_wifi_meshmgr.h>`，这个头属于 `qca-nss-clients`，不在
+`qca-nss-drv` 的 exports 里。分支从 main `3d5e554`（干净基线）切出时，`0001` 的
+`NSS_CFLAGS` 只剩 `-I.../qca-nss-drv`；而 mesh 分支的 `3e8e1fe` 早已把它扩成两行、
+给 `KernelPackage/ath11k` 加了 `+kmod-qca-nss-drv-wifi-meshmgr`（保证 InstallDev 先跑），
+并在 config seed 里选了该模块。vendor-port 重建时这些**构建/包层改动没有一起带来**。
+同一批漏掉的还有 `1c1cf47` 的 wpad-mesh 换包：没有它，即使编译过了，运行时也没有
+`CONFIG_MESH` 的 wpad，802.11s 起不来。
+
+**修复**（都用 mesh 分支已验证过的原样改动，不新发明机制）：
+- `openwrt/0001-cmcc-pz-l8-nss.patch`：`NSS_CFLAGS` 加 `qca-nss-clients` staging 目录、
+  `ath11k` 依赖加 `+kmod-qca-nss-drv-wifi-meshmgr` 的同名模块、`cmcc_pz-l8` 的
+  `DEVICE_PACKAGES` 换成 `-wpad-basic-mbedtls wpad-mesh-mbedtls`；改后与 mesh 分支
+  的 0001 **逐字节一致**（hunk 计数同步改为 18/8）。
+- `openwrt/0002-h3c-magic-nss.patch`：四个 H3C profile 同样换 wpad，与 mesh 分支一致。
+- `config/cmcc_pz-l8.config`、`config/h3c_magic.config`：各补
+  `NSS_DRV_WIFI_MESH_ENABLE`、`kmod-qca-nss-drv-wifi-meshmgr`、`MAC80211_MESH` 三行，
+  与 mesh 分支一致。
+- `scripts/setup.sh`：seed 校验补前两个符号，与 mesh 分支一致。
+- CI：vendor-port 步骤新增 NSS_CFLAGS / meshmgr 依赖断言（就是这次缺失的两条）；
+  包检查步骤新增三个 `=y` 符号、`wpad-mesh-mbedtls=m`、五个 profile 的 wpad 换包检查；
+  多 profile pass 里删除显式的 `wpad-mesh-mbedtls=y`，让它按 MODULE_DEFAULT 重算成 `=m`。
+  以后这类"干净基线漏带构建前提"会在 2 分钟内被挡住，而不是一小时后才暴露。
+
+**本地复核**：YAML 可解析；`assert_local.sh` 全部通过；15 个 ath11k 补丁重放后
+`nss.c` 与上一轮字节一致；`999S` 在重建的 `nss_export.c` 上仍可干净应用。
