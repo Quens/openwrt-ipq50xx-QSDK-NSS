@@ -948,15 +948,16 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  		}
  	}
  
-@@ -1589,7 +1848,7 @@ static int ip6mr_sk_init(struct mr_table
- 	struct net *net = sock_net(sk);
+@@ -1595,8 +1595,8 @@ static int ip6mr_sk_init(struct sock *sk)
+ 		goto out_unlock;
+ 	}
  
- 	rtnl_lock();
 -	spin_lock(&mrt_lock);
 +	spin_lock_bh(&mrt_lock);
  	if (rtnl_dereference(mrt->mroute_sk)) {
  		err = -EADDRINUSE;
  	} else {
+ 		rcu_assign_pointer(mrt->mroute_sk, sk);
 @@ -1597,7 +1856,7 @@ static int ip6mr_sk_init(struct mr_table
  		sock_set_flag(sk, SOCK_RCU_FREE);
  		atomic_inc(&net->ipv6.devconf_all->mc_forwarding);
