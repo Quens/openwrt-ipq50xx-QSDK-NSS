@@ -21,7 +21,7 @@ on:
       openwrt_ref:
         description: 'OpenWrt tag or commit to build against'
         required: false
-        default: 'v25.12.6'
+        default: 'v25.12.7'
       make_release:
         description: 'Publish a GitHub release with the images'
         type: boolean
@@ -29,7 +29,7 @@ on:
         default: true
 
 env:
-  OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'v25.12.6' }}
+  OPENWRT_REF: ${{ github.event.inputs.openwrt_ref || 'v25.12.7' }}
   TZ: Asia/Shanghai
   # Every device this workflow builds.  Adding one here is not enough: its
   # profile still has to exist in the image Makefile the patches install.
