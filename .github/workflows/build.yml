@@ -479,6 +479,16 @@ jobs:
               make V=s "package/$pkg/compile" 2>&1 | tee -a build.log | tail -150 || true
               echo "::endgroup::"
             fi
+            # A kernel failure is reported as "ERROR: target/linux failed to build."
+            # (no "package/" prefix), so the branch above never matches and the
+            # real compiler/config error stays hidden.  Rebuild just that target
+            # with V=s: tools and toolchain are already built, so this is quick,
+            # and unlike package/ it reaches the failing patch/config/compile.
+            if grep -q 'ERROR: target/linux failed to build' build.log; then
+              echo "::group::rebuilding target/linux with V=s"
+              make V=s target/linux/compile 2>&1 | tee -a build.log | tail -400 || true
+              echo "::endgroup::"
+            fi
             echo "::error::build failed; the compiler error is above, full log in build.log"
             exit 1
           fi
