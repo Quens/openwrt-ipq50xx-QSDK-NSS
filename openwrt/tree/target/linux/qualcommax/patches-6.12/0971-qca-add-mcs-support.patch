@@ -1,30 +1,16 @@
-qualcommax: ipq8074: add qca-mcs multicast snooping kernel hooks
-
-The qca-mcs IGMP/MLD snooping module and the ECM multicast classifier
-hook the bridge forwarding/FDB paths and the ipmr/ip6mr multicast route
-tables to learn group membership and offload multicast replication.
-
-Add the bridge hook points (br_get_dst_hook, br_multicast_handle_hook,
-br_notify_hook in br_input/br_device/br.c + the FDB notify glue) and the
-ipmr/ip6mr MFC offload-callback registration API. All additions are inert
-until qca-mcs registers its hooks, so the default image is unaffected.
-
-Ported from qosmio/openwrt-ipq (0604-1-qca-add-mcs-support), refreshed
-onto our bridge-mgr (0970) base.
-
-Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
-@@ -270,4 +270,10 @@ extern void br_fdb_unregister_notify(str
- extern struct net_device *br_fdb_bridge_dev_get_and_hold(struct net_bridge *br);
- /* QCA NSS bridge-mgr support - End */
- 
+@@ -274,5 +274,11 @@
+ extern void br_fdb_register_notify(struct notifier_block *nb);
+ extern void br_fdb_unregister_notify(struct notifier_block *nb);
+ /* QCA NSS ECM support - End */
++
 +/* QCA qca-mcs support - Start */
 +typedef int (br_multicast_handle_hook_t)(const struct net_bridge_port *src,
 +		struct sk_buff *skb);
 +extern br_multicast_handle_hook_t __rcu *br_multicast_handle_hook;
 +/* QCA qca-mcs support - End */
-+
+ 
  #endif
 --- a/include/linux/mroute.h
 +++ b/include/linux/mroute.h

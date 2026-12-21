@@ -80,7 +80,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  		     __be16 vlan_proto, u16 vlan_id)
 --- a/include/linux/netdevice.h
 +++ b/include/linux/netdevice.h
-@@ -650,6 +650,36 @@ enum netdev_queue_state_t {
+@@ -617,6 +617,36 @@
  	__QUEUE_STATE_FROZEN,
  };
  
@@ -117,15 +117,15 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  #define QUEUE_STATE_DRV_XOFF	(1 << __QUEUE_STATE_DRV_XOFF)
  #define QUEUE_STATE_STACK_XOFF	(1 << __QUEUE_STATE_STACK_XOFF)
  #define QUEUE_STATE_FROZEN	(1 << __QUEUE_STATE_FROZEN)
-@@ -2106,6 +2136,7 @@ struct net_device {
+@@ -2033,6 +2063,7 @@
+ 		unsigned long		priv_flags:32;
  		unsigned long		lltx:1;
- 		unsigned long		netmem_tx:1;
  	);
 +	unsigned int		priv_flags_ext;
  	const struct net_device_ops *netdev_ops;
  	const struct header_ops *header_ops;
  	struct netdev_queue	*_tx;
-@@ -3196,6 +3227,10 @@ enum netdev_cmd {
+@@ -2952,6 +2983,10 @@
  	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
  	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
  	NETDEV_XDP_FEAT_CHANGE,
@@ -200,9 +200,9 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  void fib_del_ifaddr(struct in_ifaddr *, struct in_ifaddr *);
 --- a/net/bridge/br_private.h
 +++ b/net/bridge/br_private.h
-@@ -2345,4 +2345,6 @@ void br_do_suppress_nd(struct sk_buff *s
+@@ -2329,4 +2329,6 @@
  		       u16 vid, struct net_bridge_port *p, struct nd_msg *msg);
- struct nd_msg *br_is_nd_neigh_msg(const struct sk_buff *skb, struct nd_msg *m);
+ struct nd_msg *br_is_nd_neigh_msg(struct sk_buff *skb, struct nd_msg *m);
  bool br_is_neigh_suppress_enabled(const struct net_bridge_port *p, u16 vid);
 +#define __br_get(__hook, __default, __args ...) \
 +		(__hook ? (__hook(__args)) : (__default)) /* QCA NSS ECM support */
@@ -697,18 +697,18 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  		   const struct in6_addr *daddr)
 --- a/net/ipv6/route.c
 +++ b/net/ipv6/route.c
-@@ -196,6 +196,9 @@ static void rt6_uncached_list_flush_dev(
+@@ -209,6 +209,9 @@
+ 		spin_unlock_bh(&ul->lock);
  	}
  }
- 
++
 +/* Define route change notification chain. */
 +ATOMIC_NOTIFIER_HEAD(ip6route_chain);	/* QCA NSS ECM support */
-+
+ 
  static inline const void *choose_neigh_daddr(const struct in6_addr *p,
  					     struct sk_buff *skb,
- 					     const void *daddr)
-@@ -3976,6 +3979,10 @@ int ip6_route_add(struct fib6_config *cf
- 		return err;
+@@ -3911,6 +3914,10 @@
+ 		return PTR_ERR(rt);
  
  	err = __ip6_ins_rt(rt, &cfg->fc_nlinfo, extack);
 +	if (!err)
@@ -718,7 +718,7 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  	fib6_info_release(rt);
  
  	return err;
-@@ -3997,6 +4004,9 @@ static int __ip6_del_rt(struct fib6_info
+@@ -3932,6 +3939,9 @@
  	err = fib6_del(rt, info);
  	spin_unlock_bh(&table->tb6_lock);
  
@@ -728,17 +728,19 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  out:
  	fib6_info_release(rt);
  	return err;
-@@ -6535,6 +6545,20 @@ static int ip6_route_dev_notify(struct n
- 	return NOTIFY_OK;
- }
+@@ -6399,8 +6409,22 @@
+ 	}
  
+ 	return NOTIFY_OK;
++}
++
 +/* QCA NSS ECM support - Start */
 +int rt6_register_notifier(struct notifier_block *nb)
 +{
 +	return atomic_notifier_chain_register(&ip6route_chain, nb);
-+}
+ }
 +EXPORT_SYMBOL(rt6_register_notifier);
-+
+ 
 +int rt6_unregister_notifier(struct notifier_block *nb)
 +{
 +	return atomic_notifier_chain_unregister(&ip6route_chain, nb);
@@ -928,27 +930,31 @@ Signed-off-by: Julius Bairaktaris <julius@bairaktaris.de>
  #undef XASSIGN
 --- a/net/ipv4/ip_gre.c
 +++ b/net/ipv4/ip_gre.c
-@@ -687,7 +687,9 @@ static netdev_tx_t ipgre_xmit(struct sk_buff *skb,
+@@ -687,6 +687,8 @@
  
  	if (gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT, flags)))
  		goto free_skb;
- 
-+	skb->skb_iif = dev->ifindex;
 +
++	skb->skb_iif = dev->ifindex;
+ 
  	__gre_xmit(skb, dev, tnl_params, skb->protocol, flags);
  	return NETDEV_TX_OK;
- 
-@@ -774,9 +774,11 @@ static netdev_tx_t gre_tap_xmit(struct sk_buff *skb,
- 	if (gre_handle_offloads(skb, test_bit(IP_TUNNEL_CSUM_BIT, flags)))
- 		goto free_skb;
+@@ -776,6 +778,8 @@
  
  	if (skb_cow_head(skb, dev->needed_headroom))
  		goto free_skb;
- 
-+	skb->skb_iif = dev->ifindex;
 +
++	skb->skb_iif = dev->ifindex;
+ 
  	__gre_xmit(skb, dev, &tunnel->parms.iph, htons(ETH_P_TEB), flags);
  	return NETDEV_TX_OK;
+@@ -1386,6 +1390,7 @@ static void ipgre_tap_setup(struct net_d
+ 	dev->netdev_ops	= &gre_tap_netdev_ops;
+ 	dev->priv_flags &= ~IFF_TX_SKB_SHARING;
+ 	dev->priv_flags	|= IFF_LIVE_ADDR_CHANGE;
++	dev->priv_flags_ext	|= IFF_EXT_GRE_V4_TAP;
+ 	ip_tunnel_setup(dev, gre_tap_net_id);
+ }
  
 --- a/net/ipv6/ip6_gre.c
 +++ b/net/ipv6/ip6_gre.c
