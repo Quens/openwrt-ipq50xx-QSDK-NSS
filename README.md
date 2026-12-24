@@ -2,7 +2,7 @@
 
 **中文** | [English](README.en.md)
 
-在**未修改的 OpenWrt 25.12.6 基线**（内核 6.12.112，aarch64）上为 CMCC PZ-L8
+在**未修改的 OpenWrt 25.12.7 基线**（内核 6.12.122，aarch64）上为 CMCC PZ-L8
 （IPQ5018 + QCA8337 + QCN6122）启用高通 NSS 硬件卸载。所有驱动直接取自高通官方
 的 QSDK 14.0 源码，而不是某个厂商 SDK 分支。
 
