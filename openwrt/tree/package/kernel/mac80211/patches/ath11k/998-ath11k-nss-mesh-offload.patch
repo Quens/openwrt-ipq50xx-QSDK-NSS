@@ -9,10 +9,13 @@ Three things then have to be true for a frame to survive the trip:
 
   * On transmit, the frame the host hands over is 802.3.  mac80211 built an
     802.11 header and an 802.11s header, so ath11k_nss_dp_tx() strips both
-    before the frame reaches the mesh object, which writes its own header from
-    its own table.  Broadcast and multicast are the reason this matters: they
-    have no path to look up, the link vdev floods them, and a 802.11s header
-    left in place turns the payload into garbage on the far side.
+    before the frame is sent on.  Where it goes next depends on the
+    destination, and getting this wrong is silent: a frame handed to the wrong
+    interface leaves no counter behind and simply never arrives.  Unicast goes
+    to the mesh object, which looks the address up in the path table the host
+    mirrored into it and writes the 802.11s header itself.  Broadcast and
+    multicast go to the link vdev, which has no path table but does flood the
+    radio once for everyone - there is nothing for a path lookup to match.
 
   * On receive, the mesh object delivers frames whose destination is the host,
     and the link vdev delivers the multicast exception and the special frames
@@ -97,7 +100,7 @@ index 0fdb130..b6f469c 100644
  		ieee80211_hw_set(ar->hw, SINGLE_SCAN_ON_ALL_BANDS);
  
 diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
-index c2472a1..ddaa954 100644
+index c2472a1..549afdf 100644
 --- a/drivers/net/wireless/ath/ath11k/nss.c
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
 @@ -23,6 +23,7 @@
@@ -472,7 +475,45 @@ index c2472a1..ddaa954 100644
  /*
   * Hand a frame ath11k was about to put in TCL to NSS instead.  Called from
   * ath11k_nss_dp_tx(), which has already converted an 802.11 frame to 802.3.
-@@ -1938,6 +2282,19 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1866,7 +2210,36 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+ 		return -ENOMEM;
+ 
+ 	skb->next = NULL;
+-	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
++
++#ifdef CPTCFG_MAC80211_MESH
++	/*
++	 * A mesh frame has two ways out, and which one is right depends on the
++	 * destination.
++	 *
++	 * A unicast frame goes to the mesh object: the firmware looks the
++	 * address up in the path table the host mirrored into it and writes the
++	 * 802.11s header itself.  Handing it to the link vdev instead is what
++	 * made the first port look dead - the link vdev has no path table, so
++	 * every unicast frame died there without a counter moving anywhere.
++	 *
++	 * A broadcast or multicast frame is the other way round: there is no
++	 * destination to look up, nothing for the path table to match, so it
++	 * goes to the link vdev, which sends it out of the radio once, for
++	 * everyone listening.
++	 */
++	if (ieee80211_vif_is_mesh(arvif->vif) &&
++	    ath11k_nss_mesh_offload_enabled(arvif->ar->ab)) {
++		int mesh_ifnum = READ_ONCE(arvif->nss.mesh_if_num);
++
++		if (mesh_ifnum >= 0 && !is_multicast_ether_addr(skb->data))
++			status = nss_wifi_mesh_tx_buf(nss->ctx, skb, mesh_ifnum);
++		else
++			status = nss_wifi_vdev_tx_buf(nss->ctx, skb,
++						      arvif->nss.if_num);
++	} else
++#endif
++		status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
++
+ 	if (status != NSS_TX_SUCCESS)
+ 		return -EIO;
+ 
+@@ -1938,6 +2311,19 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	cfg->vdev_id	 = vif->vdev_id;
  	cfg->opmode	 = vif->nss_opmode;
  
@@ -492,7 +533,7 @@ index c2472a1..ddaa954 100644
  	nss_wifi_vdev_msg_init(msg, ifnum,
  			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
  			       sizeof(*cfg), NULL, NULL);
-@@ -1987,8 +2344,9 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1987,8 +2373,9 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 */
  	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD,
  			    1, "MCBC_EXC_TO_HOST");
@@ -504,7 +545,7 @@ index c2472a1..ddaa954 100644
  
  	/*
  	 * Where a received frame goes next.  NSS_ETH_RX_INTERFACE hands it to
-@@ -2007,6 +2365,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2007,6 +2394,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	}
  
  	arvif->nss.if_num = ifnum;
@@ -512,7 +553,7 @@ index c2472a1..ddaa954 100644
  
  	/*
  	 * Only now, and only after the netdev is set: the per-vdev callbacks
-@@ -2038,8 +2397,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2038,8 +2426,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 * BSSID and ath11k only creates it once a BSS is assigned, so it is
  	 * handed over from ath11k_bss_assoc() instead.
  	 */
@@ -534,7 +575,7 @@ index c2472a1..ddaa954 100644
  	return 0;
  }
  
-@@ -2149,6 +2520,18 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2149,6 +2549,18 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  
  	ath11k_nss_peer_delete_all(ab, arvif->vdev_id);
  
@@ -553,7 +594,7 @@ index c2472a1..ddaa954 100644
  	nss_unregister_wifi_vdev_if(ifnum);
  	nss_dynamic_interface_dealloc_node(ifnum,
  					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
-@@ -2162,6 +2545,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2162,6 +2574,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  	arvif->nss.ndev = NULL;
  }
  
@@ -593,7 +634,7 @@ index c2472a1..ddaa954 100644
  /* ------------------------------------------------------------------- setup */
  
  bool ath11k_nss_available(void)
-@@ -2300,6 +2716,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
+@@ -2300,6 +2745,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
  	msleep(200);
  
  	nss->enabled = true;
