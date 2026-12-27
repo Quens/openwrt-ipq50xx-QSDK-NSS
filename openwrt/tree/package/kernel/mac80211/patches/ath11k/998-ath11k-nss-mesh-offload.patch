@@ -109,7 +109,7 @@ index 0fdb130..b6f469c 100644
  		ieee80211_hw_set(ar->hw, SINGLE_SCAN_ON_ALL_BANDS);
  
 diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
-index c2472a1..17d7f72 100644
+index c2472a1..dd02769 100644
 --- a/drivers/net/wireless/ath/ath11k/nss.c
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
 @@ -23,6 +23,8 @@
@@ -504,27 +504,11 @@ index c2472a1..17d7f72 100644
  /*
   * Hand a frame ath11k was about to put in TCL to NSS instead.  Called from
   * ath11k_nss_dp_tx(), which has already converted an 802.11 frame to 802.3.
-@@ -1866,7 +2230,37 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+@@ -1866,7 +2230,21 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
  		return -ENOMEM;
  
  	skb->next = NULL;
 +
-+#ifdef CPTCFG_MAC80211_MESH
-+	/*
-+	 * A mesh frame has two ways out, and which one is right depends on the
-+	 * destination.
-+	 *
-+	 * A unicast frame goes to the mesh object: the firmware looks the
-+	 * address up in the path table the host mirrored into it and writes the
-+	 * 802.11s header itself.  Handing it to the link vdev instead is what
-+	 * made the first port look dead - the link vdev has no path table, so
-+	 * every unicast frame died there without a counter moving anywhere.
-+	 *
-+	 * A broadcast or multicast frame is the other way round: there is no
-+	 * destination to look up, nothing for the path table to match, so it
-+	 * goes to the link vdev, which sends it out of the radio once, for
-+	 * everyone listening.
-+	 */
 +	/*
 +	 * Every frame - unicast and broadcast alike - leaves through the link
 +	 * vdev.
@@ -542,7 +526,7 @@ index c2472a1..17d7f72 100644
  	if (status != NSS_TX_SUCCESS)
  		return -EIO;
  
-@@ -1938,6 +2332,17 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1938,6 +2316,17 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	cfg->vdev_id	 = vif->vdev_id;
  	cfg->opmode	 = vif->nss_opmode;
  
@@ -560,7 +544,7 @@ index c2472a1..17d7f72 100644
  	nss_wifi_vdev_msg_init(msg, ifnum,
  			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
  			       sizeof(*cfg), NULL, NULL);
-@@ -2007,6 +2412,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2007,6 +2396,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	}
  
  	arvif->nss.if_num = ifnum;
@@ -568,7 +552,7 @@ index c2472a1..17d7f72 100644
  
  	/*
  	 * Only now, and only after the netdev is set: the per-vdev callbacks
-@@ -2038,8 +2444,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2038,8 +2428,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 * BSSID and ath11k only creates it once a BSS is assigned, so it is
  	 * handed over from ath11k_bss_assoc() instead.
  	 */
@@ -590,7 +574,7 @@ index c2472a1..17d7f72 100644
  	return 0;
  }
  
-@@ -2062,6 +2480,32 @@ void ath11k_nss_vdev_up(struct ath11k_vif *arvif)
+@@ -2062,6 +2464,32 @@ void ath11k_nss_vdev_up(struct ath11k_vif *arvif)
  	if (!nss->enabled || !arvif->nss.created)
  		return;
  
@@ -623,7 +607,7 @@ index c2472a1..17d7f72 100644
  	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
  	if (!msg)
  		return;
-@@ -2089,6 +2533,15 @@ void ath11k_nss_vdev_down(struct ath11k_vif *arvif)
+@@ -2089,6 +2517,15 @@ void ath11k_nss_vdev_down(struct ath11k_vif *arvif)
  	if (!nss->enabled || !arvif->nss.created)
  		return;
  
@@ -639,7 +623,7 @@ index c2472a1..17d7f72 100644
  	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
  	if (!msg)
  		return;
-@@ -2149,6 +2602,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2149,6 +2586,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  
  	ath11k_nss_peer_delete_all(ab, arvif->vdev_id);
  
@@ -656,7 +640,7 @@ index c2472a1..17d7f72 100644
  	nss_unregister_wifi_vdev_if(ifnum);
  	nss_dynamic_interface_dealloc_node(ifnum,
  					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
-@@ -2162,6 +2625,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2162,6 +2609,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  	arvif->nss.ndev = NULL;
  }
  
@@ -696,7 +680,7 @@ index c2472a1..17d7f72 100644
  /* ------------------------------------------------------------------- setup */
  
  bool ath11k_nss_available(void)
-@@ -2300,6 +2796,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
+@@ -2300,6 +2780,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
  	msleep(200);
  
  	nss->enabled = true;
