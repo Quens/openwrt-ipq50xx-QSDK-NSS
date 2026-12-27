@@ -1,0 +1,25 @@
+qualcommax: ship wpad-mesh-mbedtls instead of wpad-basic-mbedtls
+
+802.11s needs a hostapd built with mesh support, and wpad-basic-mbedtls is
+not: it compiles the mesh code out, so an interface configured in mesh mode
+comes up without it and every peer link stays down.  wpad-mesh-mbedtls is the
+same daemon with mesh and SAE compiled in.
+
+The swap is made in DEFAULT_PACKAGES rather than per device, because the two
+variants install the same /usr/sbin/wpad and cannot both be in one image -
+leaving wpad-basic-mbedtls there as a default would put a file conflict at
+image assembly, not at build time.
+
+diff --git a/target/linux/qualcommax/Makefile b/target/linux/qualcommax/Makefile
+index f08a9c8..569bdb1 100644
+--- a/target/linux/qualcommax/Makefile
++++ b/target/linux/qualcommax/Makefile
+@@ -15,7 +15,7 @@ DEFAULT_PACKAGES += \
+ 	kmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom \
+ 	kmod-leds-gpio kmod-gpio-button-hotplug \
+ 	kmod-qca-nss-dp kmod-ath11k-ahb \
+-	wpad-basic-mbedtls uboot-envtools \
++	wpad-mesh-mbedtls uboot-envtools \
+ 	e2fsprogs kmod-fs-ext4 losetup
+ 
+ $(eval $(call BuildTarget))

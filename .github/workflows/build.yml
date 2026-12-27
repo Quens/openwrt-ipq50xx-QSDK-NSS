@@ -232,6 +232,52 @@ jobs:
           echo 'CONFIG_PACKAGE_luci-theme-argon=y' >> .config
           make defconfig
 
+      # A patch that applies but never compiles is the failure mode this branch
+      # exists to rule out, and it is invisible: the build goes green, the image
+      # boots, and `iw phy` shows no mesh support because MAC80211_MESH was
+      # dropped by defconfig and the new code was compiled out.  Look for the
+      # symbols themselves in the built modules - the strongest statement the
+      # image can make short of running it.
+      - name: Verify the mesh offload code was compiled
+        if: success()
+        run: |
+          set -uo pipefail
+          find_ko() {
+            find "$GITHUB_WORKSPACE/openwrt/build_dir" -maxdepth 14 -type f \
+                 -name "$1" -newermt '2000-01-01' 2>/dev/null | head -1
+          }
+          missing=0
+
+          ko=$(find_ko mac80211.ko)
+          if [ -n "$ko" ] && grep -aq "ieee80211_mesh_path_offld_change_notify" "$ko"; then
+            echo "  ok   mac80211.ko carries the mesh path offload bridge"
+          else
+            echo "::error::mac80211.ko has no mesh path offload code - 401-mac80211-keep-mesh-path-table-in-firmware.patch did not apply, or CONFIG_PACKAGE_MAC80211_MESH is unset"
+            missing=1
+          fi
+
+          ko=$(find_ko ath11k.ko)
+          if [ -n "$ko" ] && grep -aq "ath11k_nss_mesh_path_cfg" "$ko"; then
+            echo "  ok   ath11k.ko carries the NSS mesh driver"
+          else
+            echo "::error::ath11k.ko has no NSS mesh code - 998-ath11k-nss-mesh-offload.patch did not apply"
+            missing=1
+          fi
+
+          # The mesh object lives in qca-nss-drv, gated on
+          # NSS_DRV_WIFI_MESH_ENABLE.  Without it the driver asks the firmware
+          # for a mesh node that does not exist and every mesh interface fails
+          # to come up with -EINVAL.
+          ko=$(find_ko qca-nss-drv.ko)
+          if [ -n "$ko" ] && grep -aq "nss_register_wifi_mesh_if" "$ko"; then
+            echo "  ok   qca-nss-drv.ko carries the Wi-Fi mesh object"
+          else
+            echo "::error::qca-nss-drv.ko has no Wi-Fi mesh object - CONFIG_NSS_DRV_WIFI_MESH_ENABLE did not reach the driver build"
+            missing=1
+          fi
+
+          [ "$missing" = 0 ] || exit 1
+
       - name: Verify the expected packages are selected
         run: |
           cd openwrt
@@ -245,6 +291,9 @@ jobs:
             CONFIG_PACKAGE_kmod-qca-ssdk \
             CONFIG_PACKAGE_nss-firmware-ipq50xx \
             CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+            CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
+            CONFIG_PACKAGE_MAC80211_MESH \
+            CONFIG_PACKAGE_wpad-mesh-mbedtls \
             CONFIG_NSS_FIRMWARE_VERSION_12_5 \
             CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-app-ledoff \
