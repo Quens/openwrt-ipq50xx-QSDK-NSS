@@ -28,15 +28,18 @@ diff --git a/package/kernel/mac80211/Makefile b/package/kernel/mac80211/Makefile
 index c476468..91ff821 100644
 --- a/package/kernel/mac80211/Makefile
 +++ b/package/kernel/mac80211/Makefile
-@@ -282,9 +282,15 @@ ifeq ($(BUILD_VARIANT),smallbuffers)
+@@ -282,9 +282,18 @@ ifeq ($(BUILD_VARIANT),smallbuffers)
  	C_DEFINES+= -DCONFIG_ATH10K_SMALLBUFFERS
  endif
  
-+# ath11k's NSS offload calls into qca-nss-drv, which stages its headers to
-+# $(STAGING_DIR)/usr/include/qca-nss-drv from its own Build/InstallDev.  The
-+# build-order dependency that makes them exist by now is the +kmod-qca-nss-drv
-+# on KernelPackage/ath11k in ath.mk - without it mac80211 compiles first.
-+NSS_CFLAGS:=-I$(STAGING_DIR)/usr/include/qca-nss-drv
++# ath11k's NSS offload calls into qca-nss-drv for the vdev and the radio, and
++# into qca-nss-clients for the 802.11s mesh manager, which is where the
++# firmware's mesh path table lives.  Both stage their headers from their own
++# Build/InstallDev; the build-order dependency that makes them exist by now is
++# the +kmod-qca-nss-drv and +kmod-qca-nss-drv-wifi-meshmgr on
++# KernelPackage/ath11k in ath.mk - without them mac80211 compiles first.
++NSS_CFLAGS:=-I$(STAGING_DIR)/usr/include/qca-nss-drv \
++	-I$(STAGING_DIR)/usr/include/qca-nss-clients
 +
  MAKE_OPTS:= \
  	$(subst -C $(LINUX_DIR),-C "$(PKG_BUILD_DIR)",$(KERNEL_MAKEOPTS)) \
@@ -49,12 +52,13 @@ diff --git a/package/kernel/mac80211/ath.mk b/package/kernel/mac80211/ath.mk
 index 9adb891..3e1f7de 100644
 --- a/package/kernel/mac80211/ath.mk
 +++ b/package/kernel/mac80211/ath.mk
-@@ -318,7 +318,7 @@ define KernelPackage/ath11k
+@@ -318,7 +318,8 @@ define KernelPackage/ath11k
    URL:=https://wireless.wiki.kernel.org/en/users/drivers/ath11k
    DEPENDS+= +kmod-ath +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT \
    +kmod-crypto-michael-mic +ATH11K_THERMAL:kmod-hwmon-core \
 -  +ATH11K_THERMAL:kmod-thermal +kmod-qcom-qmi-helpers
-+  +ATH11K_THERMAL:kmod-thermal +kmod-qcom-qmi-helpers +kmod-qca-nss-drv
++  +ATH11K_THERMAL:kmod-thermal +kmod-qcom-qmi-helpers +kmod-qca-nss-drv \
++  +kmod-qca-nss-drv-wifi-meshmgr
    FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/ath/ath11k/ath11k.ko
  endef
  

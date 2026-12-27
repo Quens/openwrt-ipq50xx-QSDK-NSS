@@ -553,15 +553,24 @@ jobs:
             missing=1
           fi
 
-          # The mesh object lives in qca-nss-drv, gated on
-          # NSS_DRV_WIFI_MESH_ENABLE.  Without it the driver asks the firmware
-          # for a mesh node that does not exist and every mesh interface fails
-          # to come up with -EINVAL.
-          ko=$(find_ko qca-nss-drv.ko)
-          if [ -n "$ko" ] && grep -aq "nss_register_wifi_mesh_if" "$ko"; then
-            echo "  ok   qca-nss-drv.ko carries the Wi-Fi mesh object"
+          # The mesh manager is not part of nss-drv: it comes from
+          # qca-nss-clients as qca-nss-wifi-meshmgr.ko.  Without it ath11k
+          # either fails to load (unresolved symbols) or, if the patch was
+          # built against nothing, the firmware never gets a mesh instance and
+          # the link vdev drops everything.
+          ko=$(find_ko qca-nss-wifi-meshmgr.ko)
+          if [ -n "$ko" ] && grep -aq "nss_wifi_meshmgr_if_create_sync" "$ko"; then
+            echo "  ok   qca-nss-wifi-meshmgr.ko built"
           else
-            echo "::error::qca-nss-drv.ko has no Wi-Fi mesh object - CONFIG_NSS_DRV_WIFI_MESH_ENABLE did not reach the driver build"
+            echo "::error::qca-nss-wifi-meshmgr.ko missing - CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr did not reach the build"
+            missing=1
+          fi
+
+          ko=$(find_ko ath11k.ko)
+          if [ -n "$ko" ] && grep -aq "nss_wifi_meshmgr_assoc_link_vap_sync" "$ko"; then
+            echo "  ok   ath11k.ko links the mesh manager"
+          else
+            echo "::error::ath11k.ko does not reference the mesh manager - the qca-nss-clients headers were not staged before mac80211 compiled (NSS_CFLAGS / DEPENDS in 0001)"
             missing=1
           fi
 
