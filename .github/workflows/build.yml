@@ -248,7 +248,7 @@ jobs:
             CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
             CONFIG_PACKAGE_MAC80211_MESH \
             CONFIG_PACKAGE_wpad-mesh-mbedtls \
-            CONFIG_NSS_FIRMWARE_VERSION_11_4 \
+            CONFIG_NSS_FIRMWARE_VERSION_12_5 \
             CONFIG_LUCI_LANG_zh_Hans \
             CONFIG_PACKAGE_luci-app-ledoff \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
