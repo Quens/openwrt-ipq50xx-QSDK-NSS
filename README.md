@@ -487,6 +487,34 @@ apk add kmod-fs-ext4        # 举例，任何本构建编出来的包都在这�
 
 ---
 
+## 跨厂商 Mesh（ZMesh）
+
+`feed/` 里还塞了一份第三方的 [ZMesh](docs/ZMESH.md)：`zmeshd` 当主控，用 7 个
+协议模块接管 TP-Link 易展 / 华硕 AiMesh（QWRT QMesh）/ 中兴 OEM / 标准
+EasyMesh / 原版 OpenWrt（零注入 ubus）/ 本机 `hostapd`，把不同品牌的路由并进
+同一张网；`zmesh-agent` 是装在被管节点上的微代理。
+
+镜像里默认已选：
+
+| 包 | 作用 |
+|---|---|
+| `zmeshd` + `zmeshd-ir` | 主控守护进程与协议翻译库（7 模块全静态） |
+| `zmesh-ctl` | `zmesh-ctl status/nodes/roam-status` |
+| `luci-app-zmesh` | LuCI 的 overview / nodes / advanced / quick 四页 |
+
+`zmesh-agent`（受控端微代理）也编进了包仓库，但**没选进镜像**：它开机就起，
+只在检测到本机 `zmeshd` 主控时才让位。要拿这台机器当子节点，`apk add
+zmesh-agent` 或在种子里加 `CONFIG_PACKAGE_zmesh-agent=y`。
+
+`zmeshd` 自带 `option enabled '0'`，所以刷完不会自动改无线配置——先在 LuCI
+里选角色、配 SSID，才会接管本机射频。
+
+它们和 NSS 没有编译期耦合（纯用户态），但 `sync-local-wifi` 会同步
+`/etc/config/wireless`——**调 802.11s 的时候别同时开着**。接入方式、升级流程、
+`-Werror` 与 `ucode` 依赖这些坑都写在 [docs/ZMESH.md](docs/ZMESH.md)。
+
+---
+
 ## 构建
 
 ### GitHub Actions
@@ -615,7 +643,9 @@ workflow 在 `defconfig` 之后会重新校验这些符号，所以种子要是�
 config/          .config 种子（diffconfig 输出）：cmcc_pz-l8.config、h3c_magic.config
 docs/            工程笔记——先看 FINDINGS.md；H3C.md 是 H3C 机型的移植记录
 feed/            本项目的包：qca-nss-drv、-ecm、-clients、qca-mcs、
-                 nss-firmware、ipq-wifi、qca-ssdk-shell、ipq-wifi-h3c_magic
+                 nss-firmware、ipq-wifi、qca-ssdk-shell、ipq-wifi-h3c_magic，
+                 以及第三方的 zmesh、luci-app-zmesh、zmesh-agent（GPL-2.0，
+                 原样拷贝，见 docs/ZMESH.md）
 files/           rootfs 覆盖层：nss-offload 启动脚本、LuCI 硬件读数、中文 catalog
 manifest/        这些源码锁定到的 QSDK 14.0 revision
 po/              LuCI 翻译源（编译成 files/ 下的 .lmo）

@@ -1,0 +1,6 @@
+# Third-party sources vendored verbatim into feed/ (no patches on top).
+# Update together with the copies: see docs/ZMESH.md "怎么升级".
+# name	path	revision	upstream ref
+zmesh	feed/zmesh	026dd498d5343d2d2a384cb7318e820c74919d01	refs/heads/main
+luci-app-zmesh	feed/luci-app-zmesh	026dd498d5343d2d2a384cb7318e820c74919d01	refs/heads/main
+zmesh-agent	feed/zmesh-agent	f8e42e1196e118d511cdf44d67665642ea1c2ce0	refs/heads/main
