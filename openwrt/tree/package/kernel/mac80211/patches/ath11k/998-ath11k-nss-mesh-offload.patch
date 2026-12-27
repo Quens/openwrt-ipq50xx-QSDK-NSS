@@ -9,16 +9,21 @@ mesh_mode_en as well tells the firmware the vdev is fed by a mesh object, which
 is what an earlier version of this port did and why it never worked - the vdev
 came up, took frames, and dropped every broadcast without a counter moving.
 
-Three things then have to be true for a frame to survive the trip:
+Four things then have to be true for a frame to survive the trip:
 
-  * On transmit, the frame the host hands over is 802.3.  mac80211 built an
-    802.11 header and an 802.11s header, so ath11k_nss_dp_tx() strips both
-    before the frame is sent on.  Where it goes next depends on the
-    destination.  Unicast goes to the manager, which looks the address up in
-    the path table the host mirrored into it and writes the 802.11s header
-    itself.  Broadcast and multicast go to the link vdev, which has no path
-    table but does flood the radio once for everyone - there is nothing for a
-    path lookup to match.
+  * The manager is opened, not just created.  if_create_sync() allocates the
+    encap and decap interfaces; nss_wifi_meshmgr_if_up() is what sends them
+    NSS_IF_OPEN, from ath11k_nss_vdev_up(), and if_down() closes them again.
+    A vdev whose manager never got that message behaves exactly like the one
+    with no manager at all.
+
+  * On transmit, the frame the host hands over is 802.3, and it leaves through
+    the link vdev whether it is unicast or broadcast.  The manager owns the
+    path table and the vdev is a mesh link, so the firmware resolves the
+    destination and floods broadcast itself.  Sending unicast to
+    nss_wifi_meshmgr_tx_buf() instead puts it on the manager's encap interface
+    directly - a path the vendor driver only takes with debug_mode set, and one
+    that ended in a radio firmware reset every time it was tried here.
 
   * On receive, the manager delivers frames whose destination is the host, and
     the link vdev delivers the multicast exception and the special frames
@@ -104,7 +109,7 @@ index 0fdb130..b6f469c 100644
  		ieee80211_hw_set(ar->hw, SINGLE_SCAN_ON_ALL_BANDS);
  
 diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
-index c2472a1..5835a5c 100644
+index c2472a1..17d7f72 100644
 --- a/drivers/net/wireless/ath/ath11k/nss.c
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
 @@ -23,6 +23,8 @@
@@ -503,7 +508,6 @@ index c2472a1..5835a5c 100644
  		return -ENOMEM;
  
  	skb->next = NULL;
--	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
 +
 +#ifdef CPTCFG_MAC80211_MESH
 +	/*
@@ -521,19 +525,19 @@ index c2472a1..5835a5c 100644
 +	 * goes to the link vdev, which sends it out of the radio once, for
 +	 * everyone listening.
 +	 */
-+	if (ieee80211_vif_is_mesh(arvif->vif) &&
-+	    ath11k_nss_mesh_offload_enabled(arvif->ar->ab)) {
-+		int mesh_handle = READ_ONCE(arvif->nss.mesh_handle);
-+
-+		if (mesh_handle >= 0 && !is_multicast_ether_addr(skb->data))
-+			status = (nss_tx_status_t)
-+				 nss_wifi_meshmgr_tx_buf(mesh_handle, skb);
-+		else
-+			status = nss_wifi_vdev_tx_buf(nss->ctx, skb,
-+						      arvif->nss.if_num);
-+	} else
-+#endif
-+		status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
++	/*
++	 * Every frame - unicast and broadcast alike - leaves through the link
++	 * vdev.
++	 *
++	 * The manager owns the path table and the vdev is configured as a mesh
++	 * link, so the firmware resolves the destination itself and floods
++	 * broadcast on its own.  Unicast sent to nss_wifi_meshmgr_tx_buf()
++	 * instead lands on the manager's encap interface directly, and that is
++	 * not a path a production frame survives in this firmware: the vendor
++	 * driver only takes it with debug_mode set, and every attempt here
++	 * ended with the radio firmware resetting the box.
++	 */
+ 	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
 +
  	if (status != NSS_TX_SUCCESS)
  		return -EIO;
@@ -556,19 +560,7 @@ index c2472a1..5835a5c 100644
  	nss_wifi_vdev_msg_init(msg, ifnum,
  			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
  			       sizeof(*cfg), NULL, NULL);
-@@ -1987,8 +2392,9 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
- 	 */
- 	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_CFG_MCBC_EXC_TO_HOST_CMD,
- 			    1, "MCBC_EXC_TO_HOST");
--	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_CFG_AP_BRIDGE_CMD,
--			    !arvif->nss.ap_isolate, "AP_BRIDGE");
-+	if (arvif->vif->type != NL80211_IFTYPE_MESH_POINT)
-+		ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_CFG_AP_BRIDGE_CMD,
-+				    !arvif->nss.ap_isolate, "AP_BRIDGE");
- 
- 	/*
- 	 * Where a received frame goes next.  NSS_ETH_RX_INTERFACE hands it to
-@@ -2007,6 +2413,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2007,6 +2412,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	}
  
  	arvif->nss.if_num = ifnum;
@@ -576,7 +568,7 @@ index c2472a1..5835a5c 100644
  
  	/*
  	 * Only now, and only after the netdev is set: the per-vdev callbacks
-@@ -2038,8 +2445,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2038,8 +2444,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 * BSSID and ath11k only creates it once a BSS is assigned, so it is
  	 * handed over from ath11k_bss_assoc() instead.
  	 */
@@ -598,7 +590,56 @@ index c2472a1..5835a5c 100644
  	return 0;
  }
  
-@@ -2149,6 +2568,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2062,6 +2480,32 @@ void ath11k_nss_vdev_up(struct ath11k_vif *arvif)
+ 	if (!nss->enabled || !arvif->nss.created)
+ 		return;
+ 
++#ifdef CPTCFG_MAC80211_MESH
++	/*
++	 * The manager allocates its encap and decap interfaces at create; it is
++	 * if_up that opens them with NSS_IF_OPEN.  A mesh link vdev whose
++	 * manager never got that message comes up, accepts frames, and drops
++	 * them without a counter moving - which is what "the mesh looks dead"
++	 * looked like from the host side.
++	 */
++	if (arvif->vif->type == NL80211_IFTYPE_MESH_POINT) {
++		int mesh_handle = READ_ONCE(arvif->nss.mesh_handle);
++
++		if (mesh_handle >= 0) {
++			nss_tx_status_t mesh_status;
++
++			mesh_status = (nss_tx_status_t)
++				      nss_wifi_meshmgr_if_up(mesh_handle);
++			if (mesh_status != NSS_TX_SUCCESS)
++				ath11k_warn(ab, "nss: mesh manager %d if_up failed (%d)\n",
++					    mesh_handle, mesh_status);
++			else
++				ath11k_info(ab, "nss: mesh manager %d up\n",
++					    mesh_handle);
++		}
++	}
++#endif
++
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+ 	if (!msg)
+ 		return;
+@@ -2089,6 +2533,15 @@ void ath11k_nss_vdev_down(struct ath11k_vif *arvif)
+ 	if (!nss->enabled || !arvif->nss.created)
+ 		return;
+ 
++#ifdef CPTCFG_MAC80211_MESH
++	if (arvif->vif->type == NL80211_IFTYPE_MESH_POINT) {
++		int mesh_handle = READ_ONCE(arvif->nss.mesh_handle);
++
++		if (mesh_handle >= 0)
++			nss_wifi_meshmgr_if_down(mesh_handle);
++	}
++#endif
++
+ 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+ 	if (!msg)
+ 		return;
+@@ -2149,6 +2602,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  
  	ath11k_nss_peer_delete_all(ab, arvif->vdev_id);
  
@@ -615,7 +656,7 @@ index c2472a1..5835a5c 100644
  	nss_unregister_wifi_vdev_if(ifnum);
  	nss_dynamic_interface_dealloc_node(ifnum,
  					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
-@@ -2162,6 +2591,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2162,6 +2625,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  	arvif->nss.ndev = NULL;
  }
  
@@ -655,7 +696,7 @@ index c2472a1..5835a5c 100644
  /* ------------------------------------------------------------------- setup */
  
  bool ath11k_nss_available(void)
-@@ -2300,6 +2762,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
+@@ -2300,6 +2796,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
  	msleep(200);
  
  	nss->enabled = true;
