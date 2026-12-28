@@ -640,15 +640,15 @@ index c2472a1..dd02769 100644
  	nss_unregister_wifi_vdev_if(ifnum);
  	nss_dynamic_interface_dealloc_node(ifnum,
  					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
-@@ -2162,6 +2609,39 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2162,6 +2609,40 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  	arvif->nss.ndev = NULL;
  }
  
 +/*
-+ * Ask the firmware whether it can do mesh.  The answer is a verdict, not a
-+ * feature bitmap: firmware that does not implement the message answers with an
-+ * error, and that is the only case that matters.  A firmware that implements
-+ * it fills mesh_enable, and 12.2/12.5 on this chip say yes.
++ * Ask the firmware whether it can do mesh: the answer is a verdict, not a
++ * feature bitmap.  A firmware that does not implement the message answers with
++ * an error, and that is the only case that matters; the cap_info payload is
++ * not filled by every firmware line, so the response is what counts.
 + */
 +static void ath11k_nss_mesh_capability(struct ath11k_base *ab)
 +{
@@ -661,14 +661,15 @@ index c2472a1..dd02769 100644
 +		return;
 +
 +	nss_wifili_msg_init(msg, nss->if_num,
-+			    NSS_WIFILI_SEND_MESH_CAPABILITY_INFO, 0, NULL, NULL);
++			    NSS_WIFILI_SEND_MESH_CAPABILITY_INFO,
++			    sizeof(msg->msg.cap_info), NULL, NULL);
 +	status = nss_wifili_tx_msg_sync(nss->ctx, msg);
 +
 +	if (status == NSS_TX_SUCCESS &&
 +	    msg->cm.response != NSS_CMN_RESPONSE_EMSG) {
 +		nss->mesh_offload = true;
-+		ath11k_info(ab, "nss: firmware does mesh offload (mesh_enable=%u)\n",
-+			    msg->msg.cap_info.mesh_enable);
++		ath11k_info(ab, "nss: firmware answers the mesh capability query (response=%u)\n",
++			    msg->cm.response);
 +	} else {
 +		nss->mesh_offload = false;
 +		ath11k_info(ab, "nss: firmware reports no mesh capability, 802.11s stays on the host path\n");
