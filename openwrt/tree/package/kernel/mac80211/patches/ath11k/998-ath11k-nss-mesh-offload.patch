@@ -9,7 +9,7 @@ mesh_mode_en as well tells the firmware the vdev is fed by a mesh object, which
 is what an earlier version of this port did and why it never worked - the vdev
 came up, took frames, and dropped every broadcast without a counter moving.
 
-Four things then have to be true for a frame to survive the trip:
+Six things then have to be true for a frame to survive the trip:
 
   * The manager is opened, not just created.  if_create_sync() allocates the
     encap and decap interfaces; nss_wifi_meshmgr_if_up() is what sends them
@@ -17,16 +17,30 @@ Four things then have to be true for a frame to survive the trip:
     A vdev whose manager never got that message behaves exactly like the one
     with no manager at all.
 
-  * On transmit, the frame leaves through the link vdev, unicast and broadcast
-    alike, as mac80211 built it: the vdev speaks native-wifi, so the firmware
-    sees the 802.11 header and the 802.11s header in it, resolves the path and
-    writes the encryption.  Feeding it Ethernet instead - the AP VAP framing -
-    is what an earlier version of this port did, and the firmware then never
+  * The link vdev speaks native-wifi, so the firmware sees the 802.11 header
+    and the 802.11s header inside it, resolves the path and writes the
+    encryption itself.  Feeding it Ethernet instead - the AP VAP framing - was
+    what an earlier version of this port did, and the firmware then never
     handed the frame to the mesh object at all: every wifi_mesh counter stayed
     at zero while the vdev's own counters climbed.  nss_mesh_native=0 selects
     the old framing for comparison.  Sending through
     nss_wifi_meshmgr_tx_buf() is the vendor's debug-mode path and ended in a
     radio firmware reset every time it was tried here.
+
+  * The QoS control field comes off before the frame is handed over.  For a
+    native-wifi vdev the firmware writes the QoS control field itself and sets
+    the subtype bit back, exactly as the vendor's driver does for a mesh link
+    vdev.  mac80211 builds mesh data frames as QoS data, so a copy left in the
+    header puts a second two-byte field in front of the 802.11s header: the
+    firmware then reads AE flags and TTL from the payload and drops the frame
+    with no counter moving, which is the same symptom as no manager at all.
+
+  * The 802.11s header on the wire is six bytes plus the AE addresses, not
+    sizeof(struct ieee80211s_hdr).  The struct carries eaddr1 and eaddr2, so
+    adding its size as well as the AE addresses counted twelve bytes that are
+    not there; every length check and the 802.3 rewrite came out 12 bytes
+    long, which is what turned mac80211's 44-byte layer-2 update into the
+    -EINVAL this port spent a day chasing.
 
   * On receive, the manager delivers frames whose destination is the host, and
     the link vdev delivers the multicast exception and the special frames
@@ -36,17 +50,38 @@ Four things then have to be true for a frame to survive the trip:
     completes while unicast pings fine.
 
   * The path table is mirrored, not invented: mac80211 runs HWMP and owns the
-    paths, and every add, update and delete it makes is pushed to the manager.
-    A path the firmware cannot resolve comes back as a message, and the
-    destination is handed to ieee80211_mesh_path_offld_change_notify() so
-    mac80211 runs HWMP; the frame itself is put back in front of mac80211 with
-    dev_queue_xmit() rather than being freed.
+    paths, and every add, update and delete it makes is pushed to the manager,
+    with the metadata type filled in - zero is not one of the firmware's
+    values and leaves the entry unmatchable.  A path the firmware cannot
+    resolve comes back as a message and the destination is handed to
+    ieee80211_mesh_path_offld_change_notify() so mac80211 runs HWMP.  The frame
+    behind that message is dropped: putting it back in front of mac80211 with
+    dev_queue_xmit() let eth_type_trans() read the IP header as MAC addresses
+    and learned 40:00:40:06:.. junk paths, while the frame itself was lost
+    anyway.
 
 Whether the firmware does any of this is not assumed: NSS_WIFILI_SEND_MESH_
-CAPABILITY_INFO is asked at setup, and if the answer is an error the mesh vdev
+CAPABILITY_INFO is asked at setup, and when the answer is an error, or when
+the manager cannot be created, the mesh vdev is refused rather than brought up
+to forward nothing.  mac80211 then keeps 802.11s on its own path, which is the
+state the interface can at least be debugged in.
 
+diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
+index 26c7e0b..ab67084 100644
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -1386,7 +1386,7 @@ struct ath11k_vif;
+ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+ 			 bool eth_encap);
+ void ath11k_nss_dp_ready(struct ath11k_base *ab);
+-void ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
+-			  bool add);
++int ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
++			 bool add);
+ 
+ #endif /* _CORE_H_ */
 diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 0fdb130..b6f469c 100644
+index d54c581..4d566a2 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
 @@ -6809,6 +6809,34 @@ static void ath11k_mac_bcn_tx_work(struct work_struct *work)
@@ -84,7 +119,27 @@ index 0fdb130..b6f469c 100644
  static int ath11k_mac_op_add_interface(struct ieee80211_hw *hw,
  				       struct ieee80211_vif *vif)
  {
-@@ -9995,6 +10023,9 @@ static const struct ieee80211_ops ath11k_ops = {
+@@ -7049,8 +7077,18 @@ static int ath11k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 
+ 	/* The vdev exists and its self peer with it.  Still under
+ 	 * conf_mutex, so the callee must not ask ath11k for the vif list.
++	 *
++	 * A failure here is a mesh vdev NSS could not build a manager for.
++	 * Unwind: an interface that comes up and forwards nothing is worse
++	 * than one that fails to come up, because mac80211 hands it traffic
++	 * and the failure then shows up as a dead bridge, not as an error.
+ 	 */
+-	ath11k_nss_vif_event(ar, vif, true);
++	ret = ath11k_nss_vif_event(ar, vif, true);
++	if (ret) {
++		ath11k_warn(ab, "failed to set up NSS for vdev %d: %d\n",
++			    arvif->vdev_id, ret);
++		goto err_peer_del;
++	}
+ 
+ 	mutex_unlock(&ar->conf_mutex);
+ 
+@@ -9978,6 +10016,9 @@ static const struct ieee80211_ops ath11k_ops = {
  	.remove_interface		= ath11k_mac_op_remove_interface,
  	.update_vif_offload		= ath11k_mac_op_update_vif_offload,
  	.config                         = ath11k_mac_op_config,
@@ -94,7 +149,7 @@ index 0fdb130..b6f469c 100644
  	.bss_info_changed               = ath11k_mac_op_bss_info_changed,
  	.configure_filter		= ath11k_mac_op_configure_filter,
  	.hw_scan                        = ath11k_mac_op_hw_scan,
-@@ -10405,6 +10436,16 @@ static int __ath11k_mac_register(struct ath11k *ar)
+@@ -10387,6 +10428,16 @@ static int __ath11k_mac_register(struct ath11k *ar)
  
  	ar->hw->wiphy->interface_modes = ab->hw_params.interface_modes;
  
@@ -112,7 +167,7 @@ index 0fdb130..b6f469c 100644
  		ieee80211_hw_set(ar->hw, SINGLE_SCAN_ON_ALL_BANDS);
  
 diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
-index c2472a1..8fe9ab0 100644
+index c2472a1..881edb6 100644
 --- a/drivers/net/wireless/ath/ath11k/nss.c
 +++ b/drivers/net/wireless/ath/ath11k/nss.c
 @@ -23,6 +23,8 @@
@@ -215,7 +270,7 @@ index c2472a1..8fe9ab0 100644
  		ath11k_nss_rx_deliver(ab, dev, skb);
  		return;
  	/* notifications: TXINFO, RX_ERR, TX_COMPL, PPDU/MPDU info, ... */
-@@ -1833,6 +1905,381 @@ static void ath11k_nss_vdev_msg_cb(void *app_data, struct nss_cmn_msg *msg)
+@@ -1833,6 +1905,394 @@ static void ath11k_nss_vdev_msg_cb(void *app_data, struct nss_cmn_msg *msg)
  {
  }
  
@@ -318,9 +373,15 @@ index c2472a1..8fe9ab0 100644
 +
 +/*
 + * The path-not-found exception: the firmware had a frame for a destination it
-+ * has no path to.  dev_queue_xmit() puts it back in front of mac80211, whose
-+ * mesh transmit path starts the route discovery the message callback below
-+ * asks for - and the frame itself is not lost while that happens.
++ * has no path to.  It is dropped rather than pushed back into the stack.
++ *
++ * Handing it to dev_queue_xmit() looked reasonable - mac80211 would start the
++ * route discovery - but eth_type_trans() strips the ethernet header and then
++ * reads the first two payload bytes as a length, so the IP header ends up
++ * interpreted as MAC addresses.  That is where the 40:00:40:06:.. and 60:..
++ * entries in the path and proxy tables came from, and the frame itself never
++ * got delivered anyway.  Route discovery is driven by the PATH_NOT_FOUND
++ * message below, which is the only thing that needs the frame's identity.
 + */
 +static void ath11k_nss_mesh_ext_cb(struct net_device *dev, struct sk_buff *skb,
 +				   struct napi_struct *napi)
@@ -347,10 +408,7 @@ index c2472a1..8fe9ab0 100644
 +
 +	switch (md->pkt_type) {
 +	case NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC:
-+		skb->dev = dev;
-+		skb->protocol = eth_type_trans(skb, dev);
-+		skb_reset_network_header(skb);
-+		dev_queue_xmit(skb);
++		dev_kfree_skb_any(skb);
 +		return;
 +	default:
 +		dev_kfree_skb_any(skb);
@@ -523,6 +581,16 @@ index c2472a1..8fe9ab0 100644
 +		m.path_flags = ath11k_nss_mesh_path_flags(path->flags);
 +		m.is_mesh_gate = path->mesh_gate;
 +		m.block_mesh_fwd = path->block_mesh_fwd;
++		/*
++		 * Tell the firmware which preheader the frames on this path
++		 * carry.  Left at zero the enum is not one of its values, and
++		 * the firmware treats an entry whose metadata type it does not
++		 * recognise as unusable: the path is accepted and then never
++		 * matched.  NONE is the honest answer here - mac80211 hands the
++		 * frames over with the 802.11 header on them, and the encap
++		 * interface writes its own.
++		 */
++		m.metadata_type = NSS_WIFI_MESH_PRE_HEADER_NONE;
 +		nss_wifi_meshmgr_mesh_path_add(handle, &m, NULL, NULL);
 +		break;
 +	}
@@ -597,7 +665,7 @@ index c2472a1..8fe9ab0 100644
  /*
   * Hand a frame ath11k was about to put in TCL to NSS instead.  Called from
   * ath11k_nss_dp_tx(), which has already converted an 802.11 frame to 802.3.
-@@ -1866,7 +2313,21 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+@@ -1866,7 +2326,21 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
  		return -ENOMEM;
  
  	skb->next = NULL;
@@ -619,7 +687,7 @@ index c2472a1..8fe9ab0 100644
  	if (status != NSS_TX_SUCCESS)
  		return -EIO;
  
-@@ -1888,6 +2349,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1888,6 +2362,20 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	if (!nss->enabled || arvif->nss.created)
  		return 0;
  
@@ -640,7 +708,7 @@ index c2472a1..8fe9ab0 100644
  	if (nss->radio_if_num < 0) {
  		ath11k_warn(ab, "nss: no radio interface; PDEV_INIT first\n");
  		return -EINVAL;
-@@ -1938,6 +2413,17 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1938,6 +2426,17 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	cfg->vdev_id	 = vif->vdev_id;
  	cfg->opmode	 = vif->nss_opmode;
  
@@ -658,7 +726,7 @@ index c2472a1..8fe9ab0 100644
  	nss_wifi_vdev_msg_init(msg, ifnum,
  			       NSS_WIFI_VDEV_INTERFACE_CONFIGURE_MSG,
  			       sizeof(*cfg), NULL, NULL);
-@@ -1973,10 +2459,18 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -1973,10 +2472,18 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 * firmware's defaults is how the encapsulation ends up as raw or
  	 * native-wifi while ath11k is handing it Ethernet.
  	 */
@@ -681,7 +749,7 @@ index c2472a1..8fe9ab0 100644
  	ath11k_nss_vdev_cmd(ab, ifnum, NSS_WIFI_VDEV_DROP_UNENC_CMD,
  			    0, "DROP_UNENC");
  
-@@ -2007,6 +2501,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2007,6 +2514,7 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	}
  
  	arvif->nss.if_num = ifnum;
@@ -689,7 +757,7 @@ index c2472a1..8fe9ab0 100644
  
  	/*
  	 * Only now, and only after the netdev is set: the per-vdev callbacks
-@@ -2038,8 +2533,31 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+@@ -2038,8 +2546,41 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
  	 * BSSID and ath11k only creates it once a BSS is assigned, so it is
  	 * handed over from ath11k_bss_assoc() instead.
  	 */
@@ -707,22 +775,32 @@ index c2472a1..8fe9ab0 100644
 +		int ret = ath11k_nss_mesh_create(arvif);
 +
 +		/*
-+		 * The link vdev is already up and configured, so the interface
-+		 * still comes up - but a mesh vdev no manager was joined to
-+		 * forwards nothing.  Say so with a line that cannot be mistaken
-+		 * for a successful start.
++		 * A mesh vdev no manager was joined to forwards nothing: the
++		 * link vdev takes the frames and drops them without a counter
++		 * moving.  Report the failure so the interface fails to come
++		 * up here, visibly, instead of coming up and doing nothing.
++		 * The caller (ath11k_nss_vif_event() -> add_interface) unwinds
++		 * the vdev when this returns an error.
 +		 */
-+		if (ret)
++		if (ret) {
 +			ath11k_warn(ab,
-+				    "nss: mesh manager failed (%d); the mesh vdev is up but nothing will be forwarded\n",
++				    "nss: mesh manager failed (%d); refusing the mesh vdev\n",
 +				    ret);
++			/*
++			 * Nothing to undo here: ath11k_mac_op_add_interface()
++			 * sees the error and walks its own unwind, which
++			 * deletes the peer, the vdev and this registration.
++			 * Doing it here as well deletes them twice.
++			 */
++			return ret;
++		}
 +	}
 +#endif
 +
  	return 0;
  }
  
-@@ -2062,6 +2580,32 @@ void ath11k_nss_vdev_up(struct ath11k_vif *arvif)
+@@ -2062,6 +2603,32 @@ void ath11k_nss_vdev_up(struct ath11k_vif *arvif)
  	if (!nss->enabled || !arvif->nss.created)
  		return;
  
@@ -755,7 +833,7 @@ index c2472a1..8fe9ab0 100644
  	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
  	if (!msg)
  		return;
-@@ -2089,6 +2633,15 @@ void ath11k_nss_vdev_down(struct ath11k_vif *arvif)
+@@ -2089,6 +2656,15 @@ void ath11k_nss_vdev_down(struct ath11k_vif *arvif)
  	if (!nss->enabled || !arvif->nss.created)
  		return;
  
@@ -771,7 +849,7 @@ index c2472a1..8fe9ab0 100644
  	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
  	if (!msg)
  		return;
-@@ -2149,6 +2702,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2149,6 +2725,16 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  
  	ath11k_nss_peer_delete_all(ab, arvif->vdev_id);
  
@@ -788,7 +866,7 @@ index c2472a1..8fe9ab0 100644
  	nss_unregister_wifi_vdev_if(ifnum);
  	nss_dynamic_interface_dealloc_node(ifnum,
  					   NSS_DYNAMIC_INTERFACE_TYPE_VAP);
-@@ -2162,6 +2725,40 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
+@@ -2162,6 +2748,40 @@ void ath11k_nss_vdev_delete(struct ath11k_vif *arvif)
  	arvif->nss.ndev = NULL;
  }
  
@@ -829,7 +907,7 @@ index c2472a1..8fe9ab0 100644
  /* ------------------------------------------------------------------- setup */
  
  bool ath11k_nss_available(void)
-@@ -2300,6 +2897,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
+@@ -2300,6 +2920,7 @@ int ath11k_nss_setup(struct ath11k_base *ab)
  	msleep(200);
  
  	nss->enabled = true;
@@ -906,7 +984,7 @@ index 88bf713..52fd17a 100644
 +
  #endif /* ATH11K_NSS_H */
 diff --git a/drivers/net/wireless/ath/ath11k/nss_export.c b/drivers/net/wireless/ath/ath11k/nss_export.c
-index a4605b4..e8864cd 100644
+index a4605b4..ac81dc0 100644
 --- a/drivers/net/wireless/ath/ath11k/nss_export.c
 +++ b/drivers/net/wireless/ath/ath11k/nss_export.c
 @@ -33,6 +33,7 @@
@@ -968,18 +1046,22 @@ index a4605b4..e8864cd 100644
  {
  	static const u8 rfc1042[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
  	struct ieee80211_hdr *hdr = (void *)skb->data;
-@@ -959,7 +995,24 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
+@@ -959,7 +995,28 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
  	bool snap;
  	u8 *eth;
  
 +	/*
 +	 * msh is the 802.11s header on a mesh frame, NULL otherwise.  It sits
-+	 * between the 802.11 header and the payload, and its AE addresses -
-+	 * present according to the AE flags - are part of it.
++	 * between the 802.11 header and the payload.  On the wire it is
++	 * ieee80211_new_mesh_header()'s output: six bytes of flags/ttl plus
++	 * the AE addresses, so ETH_ALEN and then nought, one or two more.
++	 * struct ieee80211s_hdr already contains eaddr1 and eaddr2, which is
++	 * why the fixed part here is not sizeof(*msh) - that is 18 and would
++	 * count two addresses that are not on the wire.
 +	 */
  	hdrlen = ieee80211_hdrlen(hdr->frame_control);
 +	if (msh)
-+		hdrlen += sizeof(*msh) +
++		hdrlen += ETH_ALEN +
 +			  (ae == MESH_FLAGS_AE_A5_A6 ? 2 * ETH_ALEN :
 +			   ae == MESH_FLAGS_AE_A4 ? ETH_ALEN : 0);
 +
@@ -993,7 +1075,7 @@ index a4605b4..e8864cd 100644
  	if (skb->len < hdrlen)
  		return -EINVAL;
  
-@@ -967,9 +1020,6 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
+@@ -967,9 +1024,6 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
  	snap = payload >= 8 &&
  	       !memcmp(skb->data + hdrlen, rfc1042, sizeof(rfc1042));
  
@@ -1003,7 +1085,7 @@ index a4605b4..e8864cd 100644
  	if (snap) {
  		/*
  		 * RFC1042: drop the SNAP header and let the two ethertype
-@@ -1008,6 +1058,41 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
+@@ -1008,6 +1062,76 @@ static int ath11k_nss_80211_to_8023(struct sk_buff *skb)
  	return 0;
  }
  
@@ -1034,7 +1116,13 @@ index a4605b4..e8864cd 100644
 +		return -EOPNOTSUPP;
 +
 +	hdrlen = ieee80211_hdrlen(hdr->frame_control);
-+	if (skb->len < hdrlen + sizeof(*msh))
++	/*
++	 * The 802.11s header is six bytes plus the AE addresses, so ETH_ALEN
++	 * is enough to read the flags; the AE length is added by the
++	 * conversion once the flags are known, and it rejects the frame if
++	 * the addresses are not all there.
++	 */
++	if (skb->len < hdrlen + ETH_ALEN)
 +		return -EINVAL;
 +
 +	msh = (void *)(skb->data + hdrlen);
@@ -1042,10 +1130,39 @@ index a4605b4..e8864cd 100644
 +	return ath11k_nss_80211_to_8023(skb, msh, msh->flags & MESH_FLAGS_AE);
 +}
 +
++/*
++ * ath11k_nss_tx_encap_nwifi()
++ *	Strip the QoS control field the firmware writes itself.
++ *
++ * In native-wifi framing the firmware receives the 802.11 header as mac80211
++ * built it, but it writes its own QoS control field and sets the subtype bit
++ * back.  A frame that still carries one therefore ends up with two, and every
++ * field behind it - the 802.11s header, the addresses, the payload - is
++ * shifted by two bytes.  The vendor's driver does the same thing for a mesh
++ * link vdev, which is the shape this firmware expects, so it is done here
++ * rather than left to the firmware to sort out: it does not.
++ */
++static void ath11k_nss_tx_encap_nwifi(struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (void *)skb->data;
++	u8 *qos_ctl;
++
++	if (!ieee80211_is_data_qos(hdr->frame_control))
++		return;
++
++	qos_ctl = ieee80211_get_qos_ctl(hdr);
++	memmove(skb->data + IEEE80211_QOS_CTL_LEN, skb->data,
++		(void *)qos_ctl - (void *)skb->data);
++	skb_pull(skb, IEEE80211_QOS_CTL_LEN);
++
++	hdr = (void *)skb->data;
++	hdr->frame_control &= ~__cpu_to_le16(IEEE80211_STYPE_QOS_DATA);
++}
++
  int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
  		     bool eth_encap)
  {
-@@ -1024,9 +1109,47 @@ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+@@ -1024,9 +1148,55 @@ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
  
  	if (!eth_encap) {
  		struct ieee80211_hdr *hdr = (void *)skb->data;
@@ -1060,11 +1177,19 @@ index a4605b4..e8864cd 100644
 +		 * 802.11s header inside it, and resolves the path and writes
 +		 * the encryption itself.  Converting it would take away the
 +		 * very header the mesh object reads.
++		 *
++		 * The one thing that has to go is the QoS control field: the
++		 * firmware writes that one itself for a native-wifi vdev, so a
++		 * copy left in the header shifts the 802.11s header and the
++		 * payload two bytes for everything downstream.  mac80211 builds
++		 * mesh data frames as QoS data, so this always applies.
 +		 */
-+		if (ieee80211_vif_is_mesh(arvif->vif) &&
++		if (ieee80211_vif_is_mesh(arvif->vif) && arvif->nss.created &&
 +		    ath11k_nss_mesh_offload_enabled(ab) &&
-+		    ath11k_nss_mesh_native_wifi())
++		    ath11k_nss_mesh_native_wifi()) {
++			ath11k_nss_tx_encap_nwifi(skb);
 +			return ath11k_nss_tx(arvif, skb);
++		}
 +
 +		/*
 +		 * A mesh data frame carries an 802.11s header between the
@@ -1083,7 +1208,7 @@ index a4605b4..e8864cd 100644
 +		 */
 +		if (ieee80211_vif_is_mesh(arvif->vif) &&
 +		    ath11k_nss_mesh_offload_enabled(ab)) {
-+			if (skb->len < hdrlen + sizeof(*msh))
++			if (skb->len < hdrlen + ETH_ALEN)
 +				return -EINVAL;
 +
 +			msh = (void *)(skb->data + hdrlen);
@@ -1093,7 +1218,7 @@ index a4605b4..e8864cd 100644
  		/*
  		 * mac80211 sends control-port frames as 802.11 data even with
  		 * encap offload on, so the EAPOL of a WPA2 handshake lands
-@@ -1055,7 +1178,7 @@ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
+@@ -1055,7 +1225,7 @@ int ath11k_nss_dp_tx(struct ath11k_vif *arvif, struct sk_buff *skb,
  			return 0;
  		}
  
@@ -1102,3 +1227,56 @@ index a4605b4..e8864cd 100644
  		if (ret) {
  			/*
  			 * Log this loudly, not at debug level.  Every firmware
+@@ -1229,13 +1399,16 @@ EXPORT_SYMBOL(ath11k_nss_dp_ready);
+  * vdev is deleted.  ar->conf_mutex is held both times, so the callee must not
+  * call back into ath11k_nss_get_vifs() - everything it needs is here.
+  *
++ * On add the return value is the vdev's: a mesh vdev is refused when its
++ * manager cannot be built, and add_interface has to unwind on that.
++ *
+  * The netdev matters as much as the vdev id.  An excepted frame has to be
+  * handed back on the interface it arrived on or the bridge never sees it, and
+  * ECM maps a netdev to an NSS interface number through this registration,
+  * which is the prerequisite for a wifi flow being accelerated at all.
+  */
+-void ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
+-			  bool add)
++int ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
++			 bool add)
+ {
+ 	struct ath11k_base *ab = ar->ab;
+ 	struct ath11k_vif *arvif;
+@@ -1245,10 +1418,10 @@ void ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
+ 
+ 	slot = ath11k_nss_soc_slot(ab);
+ 	if (slot < 0 || !(ath11k_nss_offload_mask & BIT(slot)))
+-		return;
++		return 0;
+ 
+ 	if (!vif)
+-		return;
++		return 0;
+ 
+ 	arvif = ath11k_vif_to_arvif(vif);
+ 	wdev = ieee80211_vif_to_wdev(vif);
+@@ -1278,10 +1451,17 @@ void ath11k_nss_vif_event(struct ath11k *ar, struct ieee80211_vif *vif,
+ 		   add ? "add" : "del", out.vdev_id, out.nss_opmode,
+ 		   out.netdev, out.netdev ? out.netdev->ifindex : -1);
+ 
+-	if (add)
+-		ath11k_nss_vdev_create(arvif, &out);
+-	else
++	if (!add) {
+ 		ath11k_nss_vdev_delete(arvif);
++		return 0;
++	}
++
++	/*
++	 * The only reason creation fails is a mesh vdev whose manager could
++	 * not be built, and that has to fail the interface: a link vdev
++	 * without a mesh object takes every frame and drops it silently.
++	 */
++	return ath11k_nss_vdev_create(arvif, &out);
+ }
+ EXPORT_SYMBOL(ath11k_nss_vif_event);
+ 
