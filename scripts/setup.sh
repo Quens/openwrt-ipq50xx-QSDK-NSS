@@ -65,6 +65,10 @@ done
 
 # ---------------------------------------------------------------- 3. new files
 say "Copying files that do not exist upstream"
+# OpenWrt applies patches with `ls | sort`, so 1000-* sorted before 990-* and
+# failed on the 998 source context.  It is now 9999-*; remove the stale name
+# from trees that were prepared before the rename.
+rm -f "$OW/package/kernel/mac80211/patches/ath11k/1000-ath11k-nss-mesh-framing-diagnostics.patch"
 ( cd "$HERE/openwrt/tree" && find . -type f -print0 |
   while IFS= read -r -d '' f; do
       install -Dm644 "$f" "$OW/${f#./}"
