@@ -245,7 +245,9 @@ jobs:
             CONFIG_PACKAGE_kmod-qca-ssdk \
             CONFIG_PACKAGE_nss-firmware-ipq50xx \
             CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+            CONFIG_NSS_DRV_WIFI_EXT_VDEV_ENABLE \
             CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
+            CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
             CONFIG_PACKAGE_MAC80211_MESH \
             CONFIG_PACKAGE_wpad-mesh-mbedtls \
             CONFIG_NSS_FIRMWARE_VERSION_12_5 \
@@ -550,6 +552,18 @@ jobs:
             echo "  ok   ath11k.ko carries the NSS mesh driver"
           else
             echo "::error::ath11k.ko has no NSS mesh code - 998-ath11k-nss-mesh-offload.patch did not apply"
+            missing=1
+          fi
+
+          # The path reply callback is only ever taken as an address, so it
+          # cannot be inlined away: its presence proves the rewritten 998
+          # (synchronous vdev configure, QoS strip, path events) compiled in,
+          # not just the old mesh path code.
+          ko=$(find_ko ath11k.ko)
+          if [ -n "$ko" ] && grep -aq "ath11k_nss_mesh_path_reply_cb" "$ko"; then
+            echo "  ok   ath11k.ko carries the synchronous mesh vdev bring-up"
+          else
+            echo "::error::ath11k.ko has the old mesh code - 998-ath11k-nss-mesh-offload.patch is not the version with the vdev configure / QoS changes"
             missing=1
           fi
 

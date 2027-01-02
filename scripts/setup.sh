@@ -151,9 +151,14 @@ grep -E '^CONFIG_TARGET_(BOARD|SUBTARGET|PROFILE)' "$OW/.config" || true
 missing=0
 for sym in \
     CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE \
+    CONFIG_NSS_DRV_WIFI_EXT_VDEV_ENABLE \
+    CONFIG_NSS_DRV_WIFI_MESH_ENABLE \
     CONFIG_NSS_FIRMWARE_VERSION_12_5 \
     CONFIG_PACKAGE_kmod-qca-nss-drv \
-    CONFIG_PACKAGE_nss-firmware-ipq50xx
+    CONFIG_PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
+    CONFIG_PACKAGE_nss-firmware-ipq50xx \
+    CONFIG_PACKAGE_MAC80211_MESH \
+    CONFIG_PACKAGE_wpad-mesh-mbedtls
 do
     grep -q "^${sym}=y" "$OW/.config" || { echo "  MISSING: $sym"; missing=1; }
 done
@@ -163,6 +168,14 @@ if [ "$missing" != 0 ]; then
     echo "         Without WIFIOFFLOAD, qca-nss-drv is built with no wifili and"
     echo "         ath11k.ko fails to link.  Without the 12.5 firmware choice the"
     echo "         build succeeds and the wifili peer-stats ABI is silently wrong."
+    echo "         The mesh symbols are the same kind of silent loss: ath11k's mesh"
+    echo "         vdev refuses to come up unless the firmware reports mesh"
+    echo "         capability (MESH_ENABLE), and without EXT_VDEV the link vdev"
+    echo "         and its manager cannot be created at all.  The meshmgr package"
+    echo "         and MAC80211_MESH are what compile the two halves of the"
+    echo "         handshake; without wpad-mesh there is no SAE to authenticate"
+    echo "         the link.  defconfig drops any of them without a word when a"
+    echo "         dependency goes missing."
     echo "         Re-enable them in menuconfig, or run RESEED=1 $0 $OW"
 fi
 
