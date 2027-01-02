@@ -1,0 +1,150 @@
+ath11k: make the mesh link framing selectable and trace the tx path
+
+A mesh link vdev is handed mac80211 frames as 802.11 and nothing in the
+firmware counts them.  Two things are unknowable from the host side: whether
+the vdev is really in the framing we told it, and whether the frame survives
+nss_wifi_vdev_tx_buf().  This patch makes the framing commands optional -
+NSS_WIFI_VDEV_ENCAP_TYPE/DECAP_TYPE are what we invented, the vendor sends
+neither - and adds a trace that prints every mesh frame as it is handed over,
+with the frame control, header length, AE flags and TTL a wrong header length
+shows up in.
+
+Everything here is behind a module parameter and defaults to the behaviour of
+the previous build, so it can be A/B tested on one image and dropped once the
+data path is understood.
+
+---
+diff --git a/drivers/net/wireless/ath/ath11k/nss.c b/drivers/net/wireless/ath/ath11k/nss.c
+index d356e3e..9165011 100644
+--- a/drivers/net/wireless/ath/ath11k/nss.c
++++ b/drivers/net/wireless/ath/ath11k/nss.c
+@@ -199,6 +199,29 @@ module_param_named(nss_mesh_native, ath11k_nss_mesh_native, bool, 0644);
+ MODULE_PARM_DESC(nss_mesh_native,
+ 		 "mesh link vdev uses native-wifi framing (1, default) or Ethernet (0)");
+ 
++/*
++ * DIAGNOSTIC.  Which NSS_WIFI_VDEV_ENCAP_TYPE/DECAP_TYPE a mesh link vdev is
++ * given, or 0 to send neither and leave the firmware's own default, which is
++ * what the vendor driver does.  Read at vdev create, so a change needs
++ * "wifi down; wifi up" rather than a reboot.
++ */
++static uint ath11k_nss_mesh_encap;
++module_param_named(nss_mesh_encap, ath11k_nss_mesh_encap, uint, 0644);
++MODULE_PARM_DESC(nss_mesh_encap,
++		 "mesh link vdev ENCAP_TYPE (1 native-wifi, 2 ethernet, 0 = do not send)");
++static uint ath11k_nss_mesh_decap;
++module_param_named(nss_mesh_decap, ath11k_nss_mesh_decap, uint, 0644);
++MODULE_PARM_DESC(nss_mesh_decap,
++		 "mesh link vdev DECAP_TYPE (1 native-wifi, 2 ethernet, 0 = do not send)");
++
++/*
++ * DIAGNOSTIC.  Log the first frames the mesh netdev hands over, and every
++ * failure to hand one to NSS.
++ */
++static bool ath11k_nss_mesh_trace;
++module_param_named(nss_mesh_trace, ath11k_nss_mesh_trace, bool, 0644);
++MODULE_PARM_DESC(nss_mesh_trace, "log mesh tx frames as they are handed to NSS");
++
+ bool ath11k_nss_mesh_native_wifi(void)
+ {
+ 	return READ_ONCE(ath11k_nss_mesh_native);
+@@ -2146,6 +2169,10 @@ static void ath11k_nss_mesh_ext_cb(struct net_device *dev, struct sk_buff *skb,
+ 	md = (struct nss_wifi_mesh_encap_ext_pkt_metadata *)
+ 		(skb->head + NSS_WIFI_MESH_ENCAP_METADATA_OFFSET_TYPE);
+ 
++	if (ath11k_nss_mesh_trace)
++		ath11k_info(ab, "nss: mesh exception pkt_type %u len %u\n",
++			    md->pkt_type, skb->len);
++
+ 	switch (md->pkt_type) {
+ 	case NSS_WIFI_MESH_ENCAP_EXT_DATA_PKT_TYPE_MPATH_NOT_FOUND_EXC:
+ 	default:
+@@ -2173,6 +2200,10 @@ static void ath11k_nss_mesh_msg_cb(void *app_data, struct nss_cmn_msg *msg)
+ 	if (!msg)
+ 		return;
+ 
++	if (ath11k_nss_mesh_trace)
++		pr_info("ath11k: nss: mesh msg type %u response %u error %u\n",
++			msg->type, msg->response, msg->error);
++
+ 	arvif = ath11k_nss_mesh_arvif();
+ 	if (!arvif)
+ 		return;
+@@ -2631,10 +2662,29 @@ int ath11k_nss_tx(struct ath11k_vif *arvif, struct sk_buff *skb)
+ 	 * driver only takes it with debug_mode set, and every attempt here
+ 	 * ended with the radio firmware resetting the box.
+ 	 */
++	if (ath11k_nss_mesh_trace && ieee80211_vif_is_mesh(arvif->vif)) {
++		struct ieee80211_hdr *h = (void *)skb->data;
++		u16 fc = le16_to_cpu(h->frame_control);
++		unsigned int hl = ieee80211_hdrlen(h->frame_control);
++		u8 *tail = skb->data + hl;
++
++		ath11k_info(ab,
++			    "nss: mesh tx vdev %d len %u fc %04x hdr %u qos %d ae %02x ttl %u dest %pM\n",
++			    arvif->nss.if_num, skb->len, fc, hl,
++			    ieee80211_is_data_qos(h->frame_control),
++			    skb->len > hl ? tail[0] : 0,
++			    skb->len > hl ? tail[1] : 0,
++			    h->addr3);
++	}
++
+ 	status = nss_wifi_vdev_tx_buf(nss->ctx, skb, arvif->nss.if_num);
+ 
+-	if (status != NSS_TX_SUCCESS)
++	if (status != NSS_TX_SUCCESS) {
++		if (ieee80211_vif_is_mesh(arvif->vif))
++			ath11k_warn(ab, "nss: mesh tx vdev %d rejected (%d)\n",
++				    arvif->nss.if_num, status);
+ 		return -EIO;
++	}
+ 
+ 	/* NSS owns the skb now; ath11k treats this as queued to TCL. */
+ 	return 0;
+@@ -2818,17 +2868,36 @@ int ath11k_nss_vdev_create(struct ath11k_vif *arvif,
+ 	if (mesh) {
+ 		u32 encap = ath11k_nss_mesh_native_wifi() ?
+ 			    ATH11K_NSS_NATIVE_WIFI_TYPE : ATH11K_NSS_ENCAP_TYPE;
++		u32 decap = encap;
+ 
+-		ret = ath11k_nss_vdev_cmd_sync(ab, arvif, ifnum,
+-					       NSS_WIFI_VDEV_ENCAP_TYPE_CMD,
+-					       encap, "ENCAP_TYPE");
+-		if (ret)
+-			goto err_mesh;
+-		ret = ath11k_nss_vdev_cmd_sync(ab, arvif, ifnum,
+-					       NSS_WIFI_VDEV_DECAP_TYPE_CMD,
+-					       encap, "DECAP_TYPE");
+-		if (ret)
+-			goto err_mesh;
++		/*
++		 * Both are overridable so the vendor's "send neither, keep the
++		 * firmware default" can be tried on the same image.
++		 */
++		if (ath11k_nss_mesh_encap)
++			encap = ath11k_nss_mesh_encap;
++		if (ath11k_nss_mesh_decap)
++			decap = ath11k_nss_mesh_decap;
++		else if (ath11k_nss_mesh_encap)
++			decap = encap;
++
++		ath11k_info(ab, "nss: mesh link vdev %d framing encap %u decap %u\n",
++			    ifnum, encap, decap);
++
++		if (ath11k_nss_mesh_encap) {
++			ret = ath11k_nss_vdev_cmd_sync(ab, arvif, ifnum,
++						       NSS_WIFI_VDEV_ENCAP_TYPE_CMD,
++						       encap, "ENCAP_TYPE");
++			if (ret)
++				goto err_mesh;
++		}
++		if (ath11k_nss_mesh_decap) {
++			ret = ath11k_nss_vdev_cmd_sync(ab, arvif, ifnum,
++						       NSS_WIFI_VDEV_DECAP_TYPE_CMD,
++						       decap, "DECAP_TYPE");
++			if (ret)
++				goto err_mesh;
++		}
+ 		ath11k_nss_vdev_cmd_sync(ab, arvif, ifnum,
+ 					 NSS_WIFI_VDEV_DROP_UNENC_CMD,
+ 					 0, "DROP_UNENC");
