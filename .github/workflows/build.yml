@@ -555,17 +555,21 @@ jobs:
             missing=1
           fi
 
-          # The path reply callback is only ever taken as an address, so it
-          # cannot be inlined away: its presence proves the rewritten 998
-          # (synchronous vdev configure, QoS strip, path events) compiled in,
-          # not just the old mesh path code.
+          # The rewritten 998 (synchronous vdev configure, QoS strip, path
+          # events) is checked by the strings it prints, not by symbol name:
+          # a module's kallsyms are compressed inside the .ko, so a grep for a
+          # static function name proves nothing, while a format string sits in
+          # .rodata verbatim.
           ko=$(find_ko ath11k.ko)
-          if [ -n "$ko" ] && grep -aq "ath11k_nss_mesh_path_reply_cb" "$ko"; then
-            echo "  ok   ath11k.ko carries the synchronous mesh vdev bring-up"
-          else
-            echo "::error::ath11k.ko has the old mesh code - 998-ath11k-nss-mesh-offload.patch is not the version with the vdev configure / QoS changes"
-            missing=1
-          fi
+          for s in "nss: mesh manager %d on link vdev %d" \
+                   "nss: mesh manager create failed" \
+                   "nss: mesh path add %pM on vdev %u failed"; do
+            if [ -z "$ko" ] || ! grep -aq "$s" "$ko"; then
+              echo "::error::ath11k.ko is missing '$s' - 998-ath11k-nss-mesh-offload.patch is not the version with the vdev configure / QoS changes"
+              missing=1
+            fi
+          done
+          [ "$missing" != 0 ] || echo "  ok   ath11k.ko carries the synchronous mesh vdev bring-up"
 
           # The mesh manager is not part of nss-drv: it comes from
           # qca-nss-clients as qca-nss-wifi-meshmgr.ko.  Without it ath11k
